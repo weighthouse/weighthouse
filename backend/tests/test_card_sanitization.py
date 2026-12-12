@@ -91,7 +91,7 @@ def test_clean_strips_executable_markup():
 def test_read_model_card_sends_clean_text_downstream(
     card_path: Path, tmp_path: Path, monkeypatch
 ):
-    import app.hub_service as hub_module
+    import app.providers.huggingface as hub_module
 
     def fake_download(**_kwargs) -> Path:
         return card_path
@@ -109,7 +109,7 @@ def test_read_model_card_sends_clean_text_downstream(
 
 
 def test_read_model_card_reports_absence_not_failure(tmp_path: Path, monkeypatch):
-    import app.hub_service as hub_module
+    import app.providers.huggingface as hub_module
 
     def failing_download(**_kwargs):
         raise RuntimeError("upstream gone")

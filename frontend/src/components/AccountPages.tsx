@@ -45,6 +45,7 @@ import { formatBytes, modelHref, relativeTime, taskLabel } from '../utils'
 import { BrandMark } from './BrandMarks'
 import { useNavigate } from 'react-router-dom'
 import { useScrollMemory } from '../useScrollMemory'
+import { SourceBadge } from './SourceBadge'
 
 type ToastHandler = (message: string, tone?: 'success' | 'error') => void
 
@@ -217,7 +218,7 @@ export function SavedPage({ onToast, user }: { onToast: ToastHandler; user: User
 
   async function remove(item: SavedModel) {
     try {
-      await api.unsaveModel(item.repo_id)
+      await api.unsaveModel(item.repo_id, item.source)
       await load()
       onToast(`${item.repo_id} was removed from your saved library.`)
     } catch (reason) {
@@ -305,7 +306,7 @@ export function SavedPage({ onToast, user }: { onToast: ToastHandler; user: User
               <div className="saved-grid">
                 {items.map((item) => (
                   <article className="saved-card" key={item.id}>
-                    <button className="saved-card-open" onClick={() => navigate(modelHref(item.repo_id))}>
+                    <button className="saved-card-open" onClick={() => navigate(modelHref(item.repo_id, item.source))}>
                       <span className="saved-card-mark">{item.repo_id.slice(0, 2).toUpperCase()}</span>
                       <span>
                         <small>{item.repo_id.split('/')[0]}</small>
@@ -313,6 +314,7 @@ export function SavedPage({ onToast, user }: { onToast: ToastHandler; user: User
                       </span>
                     </button>
                     <div className="saved-card-tags">
+                      <SourceBadge source={item.source} initials />
                       {item.metadata.pipeline_tag && <span>{taskLabel(item.metadata.pipeline_tag)}</span>}
                       {item.metadata.library_name && <span>{item.metadata.library_name}</span>}
                       {item.metadata.local && <span>In library</span>}

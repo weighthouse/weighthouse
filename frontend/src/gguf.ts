@@ -57,14 +57,15 @@ export function metadataPreview(value: MetadataValue): {
   }
 }
 
-function cacheKey(repoId: string, revision: string, file: HubFile): string {
-  return [repoId, revision, file.path, file.blob_id || 'no-blob'].join('\u0000')
+function cacheKey(repoId: string, revision: string, file: HubFile, source?: string): string {
+  return [repoId, revision, file.path, file.blob_id || 'no-blob', source || 'primary'].join('\u0000')
 }
 
 async function inspect(
   repoId: string,
   revision: string,
   file: HubFile,
+  source?: string,
 ): Promise<GgufInspection> {
   const {
     GGMLQuantizationType,
@@ -77,6 +78,7 @@ async function inspect(
     revision,
     filename: file.path,
   })
+  if (source) params.set('source', source)
   const proxyUrl = `/api/hub/gguf-range?${params.toString()}`
   let bytesRead = 0
   let rangeRequests = 0
@@ -164,11 +166,12 @@ export function inspectGguf(
   repoId: string,
   revision: string,
   file: HubFile,
+  source?: string,
 ): Promise<GgufInspection> {
-  const key = cacheKey(repoId, revision, file)
+  const key = cacheKey(repoId, revision, file, source)
   const cached = inspectionCache.get(key)
   if (cached) return cached
-  const pending = inspect(repoId, revision, file).catch((error) => {
+  const pending = inspect(repoId, revision, file, source).catch((error) => {
     inspectionCache.delete(key)
     throw error
   })

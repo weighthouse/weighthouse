@@ -25,7 +25,7 @@ def uploader(client):
     ).json()["csrf_token"]
     # The model storage root outlives each fixture-fresh database, so a
     # leftover slot from an earlier test must go before creating again.
-    slot = Path(main_module.settings.model_storage) / "keeper" / "handmade"
+    slot = Path(main_module.settings.model_storage) / "user-upload" / "keeper" / "handmade"
     shutil.rmtree(slot, ignore_errors=True)
     created = client.post(
         "/api/uploads/repositories",

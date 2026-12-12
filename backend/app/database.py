@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from .brand import BRAND
+from .sources import SOURCE_HUGGINGFACE, SOURCE_USER_UPLOAD
 
 try:
     import psycopg
@@ -38,6 +39,7 @@ USER_PREFERENCE_LIMITS = {
     "groups": 4_000,
     "columns": 4_000,
     "columns_version": 8,
+    "explore": 512,
 }
 USER_PREFERENCE_JSON_LIMIT = 16_000
 
@@ -80,6 +82,30 @@ def validate_user_preferences(preferences: Any) -> dict[str, Any]:
         or not 0 <= columns_version <= 1_000_000
     ):
         raise ValueError("columns_version must be an integer.")
+    explore = preferences.get("explore")
+    if explore is not None:
+        if not isinstance(explore, dict):
+            raise ValueError("explore must be an object.")
+        if len(json.dumps(explore)) > USER_PREFERENCE_LIMITS["explore"]:
+            raise ValueError("explore exceeds its size limit.")
+        allowed = {"source", "sort", "task", "library", "parameters"}
+        unknown_explore = sorted(set(explore) - allowed)
+        if unknown_explore:
+            raise ValueError(
+                f"Unknown explore preference key(s): {', '.join(unknown_explore)}."
+            )
+        string_limits = {"source": 32, "task": 100, "library": 100, "parameters": 32}
+        for key, limit in string_limits.items():
+            value = explore.get(key)
+            if value is not None and (
+                not isinstance(value, str) or len(value) > limit
+            ):
+                raise ValueError(f"explore.{key} must be a string within its limit.")
+        sort = explore.get("sort")
+        if sort is not None and sort not in ("trending", "downloads", "updated", "likes"):
+            raise ValueError(
+                "explore.sort must be one of: trending, downloads, updated, likes."
+            )
     for key in ("views", "groups"):
         value = preferences.get(key)
         if value is None:
@@ -276,6 +302,7 @@ class Database:
                 CREATE TABLE IF NOT EXISTS watched_models (
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    source TEXT NOT NULL DEFAULT 'huggingface',
                     repo_id TEXT NOT NULL,
                     metadata_json TEXT NOT NULL DEFAULT '{}',
                     last_seen_sha TEXT,
@@ -284,7 +311,7 @@ class Database:
                     checked_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    UNIQUE(user_id, repo_id)
+                    UNIQUE(user_id, source, repo_id)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_watched_models_user
@@ -295,6 +322,7 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS model_notes (
                     id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL DEFAULT 'huggingface',
                     repo_id TEXT NOT NULL,
                     author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                     body TEXT NOT NULL,
@@ -312,6 +340,7 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS downloads (
                     id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL DEFAULT 'huggingface',
                     repo_id TEXT NOT NULL,
                     revision TEXT NOT NULL,
                     status TEXT NOT NULL,
@@ -334,8 +363,11 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_downloads_status
                     ON downloads(status, updated_at DESC);
 
+
+
                 CREATE TABLE IF NOT EXISTS local_models (
-                    repo_id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL DEFAULT 'huggingface',
+                    repo_id TEXT NOT NULL,
                     relative_path TEXT NOT NULL UNIQUE,
                     size_bytes INTEGER NOT NULL DEFAULT 0,
                     file_count INTEGER NOT NULL DEFAULT 0,
@@ -354,7 +386,8 @@ class Database:
                     cached INTEGER NOT NULL DEFAULT 1,
                     remote_uri TEXT,
                     location TEXT NOT NULL DEFAULT 'primary',
-                    parameter_count INTEGER
+                    parameter_count INTEGER,
+                    PRIMARY KEY (source, repo_id)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_local_models_modified
@@ -365,6 +398,7 @@ class Database:
                     target_id TEXT NOT NULL,
                     target_name TEXT NOT NULL,
                     target_kind TEXT NOT NULL CHECK (target_kind IN ('ollama', 'vllm')),
+                    source TEXT NOT NULL DEFAULT 'huggingface',
                     repo_id TEXT NOT NULL,
                     runtime_model_name TEXT NOT NULL,
                     source_file TEXT,
@@ -384,7 +418,7 @@ class Database:
                     ON runtime_jobs(created_at DESC);
 
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_runtime_jobs_active_model
-                    ON runtime_jobs(target_id, repo_id)
+                    ON runtime_jobs(target_id, source, repo_id)
                     WHERE status IN ('queued', 'preparing', 'transferring', 'loading');
 
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_runtime_jobs_active_vllm
@@ -405,12 +439,13 @@ class Database:
                 CREATE TABLE IF NOT EXISTS saved_models (
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    source TEXT NOT NULL DEFAULT 'huggingface',
                     repo_id TEXT NOT NULL,
                     note TEXT NOT NULL DEFAULT '',
                     metadata_json TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    UNIQUE(user_id, repo_id)
+                    UNIQUE(user_id, source, repo_id)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_saved_models_user_updated
@@ -426,14 +461,16 @@ class Database:
                 CREATE TABLE IF NOT EXISTS owned_repositories (
                     id TEXT PRIMARY KEY,
                     owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
-                    repo_id TEXT NOT NULL UNIQUE,
+                    source TEXT NOT NULL DEFAULT 'user-upload',
+                    repo_id TEXT NOT NULL,
                     description TEXT NOT NULL DEFAULT '',
                     visibility TEXT NOT NULL DEFAULT 'private'
                         CHECK (visibility IN ('private', 'shared')),
                     status TEXT NOT NULL DEFAULT 'uploading'
                         CHECK (status IN ('uploading', 'ready')),
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(source, repo_id)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_owned_repositories_owner
@@ -446,11 +483,12 @@ class Database:
                 );
 
                 CREATE TABLE IF NOT EXISTS model_card_snapshots (
+                    source TEXT NOT NULL DEFAULT 'huggingface',
                     repo_id TEXT NOT NULL,
                     sha TEXT NOT NULL,
                     card_text TEXT NOT NULL,
                     fetched_at TEXT NOT NULL,
-                    PRIMARY KEY (repo_id, sha)
+                    PRIMARY KEY (source, repo_id, sha)
                 );
                 """
             )
@@ -492,6 +530,7 @@ class Database:
                 connection.execute(
                     "ALTER TABLE local_models ADD COLUMN parameter_count INTEGER"
                 )
+            self._migrate_source_columns(connection)
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_downloads_user_created "
                 "ON downloads(user_id, created_at DESC)"
@@ -516,6 +555,198 @@ class Database:
                 (table,),
             ).fetchall()
         return {row["name"] for row in rows}
+
+    def _migrate_source_columns(
+        self, connection: sqlite3.Connection | _PostgresConnection
+    ) -> None:
+        """Bring pre-source schemas up to the per-source identity model.
+
+        Columns are additive; tables whose keys widened are rebuilt inside
+        a new-table/rename swap. Existing rows backfill to 'huggingface'
+        except user uploads, which become 'user-upload'.
+        """
+        for table in ("downloads", "model_notes", "runtime_jobs"):
+            if "source" not in self._column_names(connection, table):
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN source "
+                    "TEXT NOT NULL DEFAULT 'huggingface'"
+                )
+        self._rebuild_table(
+            connection,
+            table="owned_repositories",
+            create_sql="""
+                CREATE TABLE owned_repositories_new (
+                    id TEXT PRIMARY KEY,
+                    owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+                    source TEXT NOT NULL DEFAULT 'user-upload',
+                    repo_id TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    visibility TEXT NOT NULL DEFAULT 'private'
+                        CHECK (visibility IN ('private', 'shared')),
+                    status TEXT NOT NULL DEFAULT 'uploading'
+                        CHECK (status IN ('uploading', 'ready')),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(source, repo_id)
+                )""",
+            insert_sql="""
+                INSERT INTO owned_repositories_new (
+                    id, owner_id, source, repo_id, description, visibility,
+                    status, created_at, updated_at
+                ) SELECT id, owner_id, 'user-upload', repo_id, description,
+                    visibility, status, created_at, updated_at
+                FROM owned_repositories""",
+        )
+        self._rebuild_table(
+            connection,
+            table="local_models",
+            create_sql="""
+                CREATE TABLE local_models_new (
+                    source TEXT NOT NULL DEFAULT 'huggingface',
+                    repo_id TEXT NOT NULL,
+                    relative_path TEXT NOT NULL UNIQUE,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    file_count INTEGER NOT NULL DEFAULT 0,
+                    modified_at TEXT NOT NULL,
+                    downloaded_at TEXT,
+                    revision TEXT,
+                    sha TEXT,
+                    pipeline_tag TEXT,
+                    library_name TEXT,
+                    license TEXT,
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    source_url TEXT,
+                    managed INTEGER NOT NULL DEFAULT 0,
+                    storage_backend TEXT NOT NULL DEFAULT 'filesystem',
+                    cached INTEGER NOT NULL DEFAULT 1,
+                    remote_uri TEXT,
+                    location TEXT NOT NULL DEFAULT 'primary',
+                    parameter_count INTEGER,
+                    PRIMARY KEY (source, repo_id)
+                )""",
+            insert_sql="""
+                INSERT INTO local_models_new (
+                    source, repo_id, relative_path, size_bytes, file_count,
+                    modified_at, downloaded_at, revision, sha, pipeline_tag,
+                    library_name, license, tags_json, config_json, source_url,
+                    managed, storage_backend, cached, remote_uri, location,
+                    parameter_count
+                ) SELECT CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM owned_repositories o
+                            WHERE o.repo_id = local_models.repo_id
+                        ) THEN 'user-upload' ELSE 'huggingface' END,
+                    repo_id, relative_path, size_bytes, file_count,
+                    modified_at, downloaded_at, revision, sha, pipeline_tag,
+                    library_name, license, tags_json, config_json, source_url,
+                    managed, storage_backend, cached, remote_uri, location,
+                    parameter_count
+                FROM local_models""",
+        )
+        self._rebuild_table(
+            connection,
+            table="watched_models",
+            create_sql="""
+                CREATE TABLE watched_models_new (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    source TEXT NOT NULL DEFAULT 'huggingface',
+                    repo_id TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    last_seen_sha TEXT,
+                    upstream_sha TEXT,
+                    changed_at TEXT,
+                    checked_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(user_id, source, repo_id)
+                )""",
+            insert_sql="""
+                INSERT INTO watched_models_new (
+                    id, user_id, source, repo_id, metadata_json,
+                    last_seen_sha, upstream_sha, changed_at, checked_at,
+                    created_at, updated_at
+                ) SELECT id, user_id, 'huggingface', repo_id, metadata_json,
+                    last_seen_sha, upstream_sha, changed_at, checked_at,
+                    created_at, updated_at
+                FROM watched_models""",
+        )
+        self._rebuild_table(
+            connection,
+            table="saved_models",
+            create_sql="""
+                CREATE TABLE saved_models_new (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    source TEXT NOT NULL DEFAULT 'huggingface',
+                    repo_id TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(user_id, source, repo_id)
+                )""",
+            insert_sql="""
+                INSERT INTO saved_models_new (
+                    id, user_id, source, repo_id, note, metadata_json,
+                    created_at, updated_at
+                ) SELECT id, user_id, 'huggingface', repo_id, note,
+                    metadata_json, created_at, updated_at
+                FROM saved_models""",
+        )
+        self._rebuild_table(
+            connection,
+            table="model_card_snapshots",
+            create_sql="""
+                CREATE TABLE model_card_snapshots_new (
+                    source TEXT NOT NULL DEFAULT 'huggingface',
+                    repo_id TEXT NOT NULL,
+                    sha TEXT NOT NULL,
+                    card_text TEXT NOT NULL,
+                    fetched_at TEXT NOT NULL,
+                    PRIMARY KEY (source, repo_id, sha)
+                )""",
+            insert_sql="""
+                INSERT INTO model_card_snapshots_new (
+                    source, repo_id, sha, card_text, fetched_at
+                ) SELECT 'huggingface', repo_id, sha, card_text, fetched_at
+                FROM model_card_snapshots""",
+        )
+        connection.execute("DROP INDEX IF EXISTS idx_runtime_jobs_active_model")
+        connection.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_runtime_jobs_active_model
+               ON runtime_jobs(target_id, source, repo_id)
+               WHERE status IN ('queued', 'preparing', 'transferring', 'loading')"""
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_downloads_repo_status "
+            "ON downloads(source, repo_id, status)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_model_notes_source_repo "
+            "ON model_notes(source, repo_id, created_at DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_local_models_modified "
+            "ON local_models(modified_at DESC)"
+        )
+
+    def _rebuild_table(
+        self,
+        connection: sqlite3.Connection | _PostgresConnection,
+        *,
+        table: str,
+        create_sql: str,
+        insert_sql: str,
+    ) -> None:
+        if "source" in self._column_names(connection, table):
+            return
+        connection.execute(f"DROP TABLE IF EXISTS {table}_new")
+        connection.execute(create_sql)
+        connection.execute(insert_sql)
+        connection.execute(f"DROP TABLE {table}")
+        connection.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
 
     @staticmethod
     def _decode_row(
@@ -779,15 +1010,16 @@ class Database:
     # ------------------------------------------------------------------
 
     def create_model_note(self, record: dict[str, Any]) -> dict[str, Any]:
+        record = {**record, "source": record.get("source") or SOURCE_HUGGINGFACE}
         with self._write_lock, self.connect() as connection:
             connection.execute(
                 """
                 INSERT INTO model_notes (
-                    id, repo_id, author_id, body, pinned, shared,
+                    id, source, repo_id, author_id, body, pinned, shared,
                     created_at, updated_at
                 ) VALUES (
-                    :id, :repo_id, :author_id, :body, :pinned, :shared,
-                    :created_at, :updated_at
+                    :id, :source, :repo_id, :author_id, :body, :pinned,
+                    :shared, :created_at, :updated_at
                 )
                 """,
                 record,
@@ -802,7 +1034,8 @@ class Database:
         return self._decode_row(row) if row else None
 
     def list_model_notes(
-        self, repo_id: str, viewer_id: str, is_admin: bool = False
+        self, repo_id: str, viewer_id: str, is_admin: bool = False,
+        *, source: str = SOURCE_HUGGINGFACE,
     ) -> list[dict[str, Any]]:
         """Visible entries for one thread: the viewer's own entries always,
         shared entries from every author, everything for admins.
@@ -814,11 +1047,11 @@ class Database:
                        u.username AS author_username
                 FROM model_notes n
                 JOIN users u ON u.id = n.author_id
-                WHERE n.repo_id = ?
+                WHERE n.source = ? AND n.repo_id = ?
                   AND (n.shared = 1 OR n.author_id = ? OR ?)
                 ORDER BY n.pinned DESC, n.created_at DESC, n.id DESC
                 """,
-                (repo_id, viewer_id, is_admin),
+                (source, repo_id, viewer_id, is_admin),
             ).fetchall()
         return [self._decode_row(row) for row in rows]
 
@@ -846,7 +1079,7 @@ class Database:
         to them."""
         with self._write_lock, self.connect() as connection:
             row = connection.execute(
-                "SELECT repo_id, author_id FROM model_notes WHERE id = ?", (note_id,)
+                "SELECT source, repo_id, author_id FROM model_notes WHERE id = ?", (note_id,)
             ).fetchone()
             if not row:
                 return None
@@ -854,9 +1087,10 @@ class Database:
                 connection.execute(
                     """
                     UPDATE model_notes SET pinned = 0, updated_at = :updated_at
-                    WHERE repo_id = :repo_id AND author_id = :author_id AND pinned = 1
+                    WHERE source = :source AND repo_id = :repo_id AND author_id = :author_id AND pinned = 1
                     """,
                     {
+                        "source": row["source"],
                         "repo_id": row["repo_id"],
                         "author_id": row["author_id"],
                         "updated_at": updated_at,
@@ -879,7 +1113,7 @@ class Database:
         thread authored by the same author, never other people's entries."""
         with self._write_lock, self.connect() as connection:
             row = connection.execute(
-                "SELECT repo_id, author_id FROM model_notes WHERE id = ?", (note_id,)
+                "SELECT source, repo_id, author_id FROM model_notes WHERE id = ?", (note_id,)
             ).fetchone()
             if not row:
                 return None
@@ -887,9 +1121,10 @@ class Database:
                 """
                 UPDATE model_notes
                 SET shared = :shared, updated_at = :updated_at
-                WHERE repo_id = :repo_id AND author_id = :author_id
+                WHERE source = :source AND repo_id = :repo_id AND author_id = :author_id
                 """,
                 {
+                    "source": row["source"],
                     "repo_id": row["repo_id"],
                     "author_id": row["author_id"],
                     "shared": 1 if shared else 0,
@@ -910,8 +1145,8 @@ class Database:
         with self.connect() as connection:
             rows = connection.execute(
                 """
-                SELECT DISTINCT n.repo_id, n.body, n.pinned, n.created_at,
-                       u.display_name AS author_name
+                SELECT DISTINCT n.source, n.repo_id, n.body, n.pinned,
+                       n.created_at, u.display_name AS author_name
                 FROM model_notes n
                 JOIN users u ON u.id = n.author_id
                 WHERE (n.shared = 1 OR n.author_id = ? OR ?)
@@ -925,17 +1160,17 @@ class Database:
 
     def note_previews(self, viewer_id: str, is_admin: bool = False) -> dict[str, dict[str, Any]]:
         """Cell preview per copy: the pinned-else-latest entry among
-        notes visible to this viewer, keyed by repo_id. Absent key = no
-        visible notes for that copy."""
+        notes visible to this viewer, keyed by source:repo_id. Absent
+        key = no visible notes for that copy."""
         with self.connect() as connection:
             rows = connection.execute(
                 """
-                SELECT repo_id, author_id, body, pinned, created_at, author_name
+                SELECT source, repo_id, author_id, body, pinned, created_at, author_name
                 FROM (
-                    SELECT n.repo_id, n.author_id, n.body, n.pinned,
+                    SELECT n.source, n.repo_id, n.author_id, n.body, n.pinned,
                            n.created_at, u.display_name AS author_name,
                            ROW_NUMBER() OVER (
-                               PARTITION BY n.repo_id
+                               PARTITION BY n.source, n.repo_id
                                ORDER BY n.pinned DESC, n.created_at DESC, n.id DESC
                            ) AS rn
                     FROM model_notes n
@@ -946,7 +1181,7 @@ class Database:
                 """,
                 (viewer_id, is_admin),
             ).fetchall()
-        return {row["repo_id"]: self._decode_row(row) for row in rows}
+        return {f"{row['source']}:{row['repo_id']}": self._decode_row(row) for row in rows}
 
     def get_user_preferences(self, user_id: str) -> dict[str, Any]:
         with self.connect() as connection:
@@ -988,25 +1223,28 @@ class Database:
     # (repo_id, sha); refetching happens only in the caller that notices a
     # sha without a snapshot. A rolling trio of recent revisions is kept.
 
-    def get_card_snapshot(self, repo_id: str, sha: str) -> dict[str, Any] | None:
+    def get_card_snapshot(
+        self, repo_id: str, sha: str, *, source: str = SOURCE_HUGGINGFACE
+    ) -> dict[str, Any] | None:
         with self.connect() as connection:
             row = connection.execute(
                 """
-                SELECT repo_id, sha, card_text, fetched_at
+                SELECT source, repo_id, sha, card_text, fetched_at
                 FROM model_card_snapshots
-                WHERE repo_id = ? AND sha = ?
+                WHERE source = ? AND repo_id = ? AND sha = ?
                 """,
-                (repo_id, sha),
+                (source, repo_id, sha),
             ).fetchone()
         return self._decode_row(row)
 
     def store_card_snapshot(self, record: dict[str, Any]) -> None:
+        record = {**record, "source": record.get("source") or SOURCE_HUGGINGFACE}
         with self._write_lock, self.connect() as connection:
             connection.execute(
                 """
-                INSERT INTO model_card_snapshots (repo_id, sha, card_text, fetched_at)
-                VALUES (:repo_id, :sha, :card_text, :fetched_at)
-                ON CONFLICT(repo_id, sha) DO UPDATE SET
+                INSERT INTO model_card_snapshots (source, repo_id, sha, card_text, fetched_at)
+                VALUES (:source, :repo_id, :sha, :card_text, :fetched_at)
+                ON CONFLICT(source, repo_id, sha) DO UPDATE SET
                     card_text = excluded.card_text,
                     fetched_at = excluded.fetched_at
                 """,
@@ -1015,46 +1253,63 @@ class Database:
             connection.execute(
                 """
                 DELETE FROM model_card_snapshots
-                WHERE repo_id = :repo_id AND sha NOT IN (
+                WHERE source = :source AND repo_id = :repo_id
+                  AND sha NOT IN (
                     SELECT sha FROM model_card_snapshots
-                    WHERE repo_id = :repo_id
+                    WHERE source = :source AND repo_id = :repo_id
                     ORDER BY fetched_at DESC
                     LIMIT 3
                 )
                 """,
-                {"repo_id": record["repo_id"]},
+                {"source": record.get("source") or SOURCE_HUGGINGFACE,
+                 "repo_id": record["repo_id"]},
             )
 
     def create_watched_model(self, record: dict[str, Any]) -> None:
+        record = {**record, "source": record.get("source") or SOURCE_HUGGINGFACE}
         with self._write_lock, self.connect() as connection:
             connection.execute(
                 """
                 INSERT INTO watched_models (
-                    id, user_id, repo_id, metadata_json, last_seen_sha,
+                    id, user_id, source, repo_id, metadata_json, last_seen_sha,
                     upstream_sha, changed_at, checked_at, created_at, updated_at
                 ) VALUES (
-                    :id, :user_id, :repo_id, :metadata_json, :last_seen_sha,
-                    :upstream_sha, :changed_at, :checked_at, :created_at, :updated_at
+                    :id, :user_id, :source, :repo_id, :metadata_json,
+                    :last_seen_sha, :upstream_sha, :changed_at, :checked_at,
+                    :created_at, :updated_at
                 )
                 """,
                 record,
             )
 
-    def get_watched_model(
+    def find_watched_models(
         self, user_id: str, repo_id: str
+    ) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM watched_models WHERE user_id = ? AND repo_id = ? "
+                "ORDER BY source ASC",
+                (user_id, repo_id),
+            ).fetchall()
+        return [self._decode_row(row) for row in rows]
+
+    def get_watched_model(
+        self, user_id: str, repo_id: str, *, source: str = SOURCE_HUGGINGFACE
     ) -> dict[str, Any] | None:
         with self.connect() as connection:
             row = connection.execute(
-                "SELECT * FROM watched_models WHERE user_id = ? AND repo_id = ?",
-                (user_id, repo_id),
+                "SELECT * FROM watched_models WHERE user_id = ? AND source = ? AND repo_id = ?",
+                (user_id, source, repo_id),
             ).fetchone()
         return self._decode_row(row)
 
-    def delete_watched_model(self, user_id: str, repo_id: str) -> bool:
+    def delete_watched_model(
+        self, user_id: str, repo_id: str, *, source: str = SOURCE_HUGGINGFACE
+    ) -> bool:
         with self._write_lock, self.connect() as connection:
             cursor = connection.execute(
-                "DELETE FROM watched_models WHERE user_id = ? AND repo_id = ?",
-                (user_id, repo_id),
+                "DELETE FROM watched_models WHERE user_id = ? AND source = ? AND repo_id = ?",
+                (user_id, source, repo_id),
             )
             return cursor.rowcount > 0
 
@@ -1129,7 +1384,8 @@ class Database:
             )
 
     def mark_watch_seen(
-        self, user_id: str, repo_id: str, seen_sha: str, seen_at: str
+        self, user_id: str, repo_id: str, seen_sha: str, seen_at: str,
+        *, source: str = SOURCE_HUGGINGFACE,
     ) -> dict[str, Any] | None:
         """Acknowledge upstream movement on a copy-less watch."""
         with self._write_lock, self.connect() as connection:
@@ -1138,33 +1394,37 @@ class Database:
                 UPDATE watched_models
                 SET last_seen_sha = :seen_sha, upstream_sha = :seen_sha,
                     changed_at = NULL, updated_at = :seen_at
-                WHERE user_id = :user_id AND repo_id = :repo_id
+                WHERE user_id = :user_id AND source = :source AND repo_id = :repo_id
                 """,
                 {
                     "user_id": user_id,
+                    "source": source,
                     "repo_id": repo_id,
                     "seen_sha": seen_sha,
                     "seen_at": seen_at,
                 },
             )
-        return self.get_watched_model(user_id, repo_id)
+        return self.get_watched_model(user_id, repo_id, source=source)
 
     def create_download(self, record: dict[str, Any]) -> dict[str, Any]:
         params = {
             **record, "user_id": record.get("user_id"),
+            "source": record.get("source") or SOURCE_HUGGINGFACE,
             "queued_at": record.get("queued_at") or record["created_at"],
         }
         with self._write_lock, self.connect() as connection:
             connection.execute(
                 """
                 INSERT INTO downloads (
-                    id, repo_id, revision, status, total_bytes, downloaded_bytes,
-                    progress, speed_bps, error, target_path, payload_json,
-                    metadata_json, created_at, updated_at, completed_at, user_id, queued_at
+                    id, source, repo_id, revision, status, total_bytes,
+                    downloaded_bytes, progress, speed_bps, error, target_path,
+                    payload_json, metadata_json, created_at, updated_at,
+                    completed_at, user_id, queued_at
                 ) VALUES (
-                    :id, :repo_id, :revision, :status, :total_bytes, :downloaded_bytes,
-                    :progress, :speed_bps, :error, :target_path, :payload_json,
-                    :metadata_json, :created_at, :updated_at, :completed_at, :user_id, :queued_at
+                    :id, :source, :repo_id, :revision, :status, :total_bytes,
+                    :downloaded_bytes, :progress, :speed_bps, :error, :target_path,
+                    :payload_json, :metadata_json, :created_at, :updated_at,
+                    :completed_at, :user_id, :queued_at
                 )
                 """,
                 params,
@@ -1222,18 +1482,20 @@ class Database:
                 ).fetchall()
         return [self._decode_row(row) for row in rows]
 
-    def find_active_download(self, repo_id: str) -> dict[str, Any] | None:
+    def find_active_download(
+        self, repo_id: str, *, source: str = SOURCE_HUGGINGFACE
+    ) -> dict[str, Any] | None:
         # A paused job still owns its target directory: moves, deletes,
         # and new queues for the same repository wait on it (or resume it).
         with self.connect() as connection:
             row = connection.execute(
                 """
                 SELECT * FROM downloads
-                WHERE repo_id = ?
+                WHERE repo_id = ? AND source = ?
                     AND status IN ('queued', 'preparing', 'downloading', 'paused')
                 ORDER BY created_at DESC LIMIT 1
                 """,
-                (repo_id,),
+                (repo_id, source),
             ).fetchone()
         return self._decode_row(row)
 
@@ -1295,16 +1557,17 @@ class Database:
         return self.get_download(download_id)
 
     def create_runtime_job(self, record: dict[str, Any]) -> dict[str, Any]:
+        record = {**record, "source": record.get("source") or SOURCE_HUGGINGFACE}
         with self._write_lock, self.connect() as connection:
             connection.execute(
                 """
                 INSERT INTO runtime_jobs (
-                    id, target_id, target_name, target_kind, repo_id,
+                    id, target_id, target_name, target_kind, source, repo_id,
                     runtime_model_name, source_file, status, total_bytes,
                     processed_bytes, progress, message, error, created_at,
                     updated_at, completed_at, user_id
                 ) VALUES (
-                    :id, :target_id, :target_name, :target_kind, :repo_id,
+                    :id, :target_id, :target_name, :target_kind, :source, :repo_id,
                     :runtime_model_name, :source_file, :status, :total_bytes,
                     :processed_bytes, :progress, :message, :error, :created_at,
                     :updated_at, :completed_at, :user_id
@@ -1347,17 +1610,17 @@ class Database:
         return [self._decode_row(row) for row in rows]
 
     def find_active_runtime_job(
-        self, target_id: str, repo_id: str
+        self, target_id: str, repo_id: str, *, source: str = SOURCE_HUGGINGFACE
     ) -> dict[str, Any] | None:
         with self.connect() as connection:
             row = connection.execute(
                 """
                 SELECT * FROM runtime_jobs
-                WHERE target_id = ? AND repo_id = ?
+                WHERE target_id = ? AND source = ? AND repo_id = ?
                   AND status IN ('queued', 'preparing', 'transferring', 'loading')
                 ORDER BY created_at DESC LIMIT 1
                 """,
-                (target_id, repo_id),
+                (target_id, source, repo_id),
             ).fetchone()
         return self._decode_row(row)
 
@@ -1395,21 +1658,24 @@ class Database:
     def upsert_local_model(self, record: dict[str, Any]) -> None:
         record = {**record, "location": record.get("location") or "primary"}
         record["parameter_count"] = record.get("parameter_count")
+        record["source"] = record.get("source") or SOURCE_HUGGINGFACE
         with self._write_lock, self.connect() as connection:
             connection.execute(
                 """
                 INSERT INTO local_models (
-                    repo_id, relative_path, size_bytes, file_count, modified_at,
-                    downloaded_at, revision, sha, pipeline_tag, library_name,
-                    license, tags_json, config_json, source_url, managed,
-                    storage_backend, cached, remote_uri, location, parameter_count
+                    source, repo_id, relative_path, size_bytes, file_count,
+                    modified_at, downloaded_at, revision, sha, pipeline_tag,
+                    library_name, license, tags_json, config_json, source_url,
+                    managed, storage_backend, cached, remote_uri, location,
+                    parameter_count
                 ) VALUES (
-                    :repo_id, :relative_path, :size_bytes, :file_count, :modified_at,
-                    :downloaded_at, :revision, :sha, :pipeline_tag, :library_name,
-                    :license, :tags_json, :config_json, :source_url, :managed,
-                    :storage_backend, :cached, :remote_uri, :location, :parameter_count
+                    :source, :repo_id, :relative_path, :size_bytes, :file_count,
+                    :modified_at, :downloaded_at, :revision, :sha, :pipeline_tag,
+                    :library_name, :license, :tags_json, :config_json,
+                    :source_url, :managed, :storage_backend, :cached,
+                    :remote_uri, :location, :parameter_count
                 )
-                ON CONFLICT(repo_id) DO UPDATE SET
+                ON CONFLICT(source, repo_id) DO UPDATE SET
                     relative_path = excluded.relative_path,
                     size_bytes = excluded.size_bytes,
                     file_count = excluded.file_count,
@@ -1452,10 +1718,30 @@ class Database:
                 ).fetchall()
         return [self._decode_row(row) for row in rows]
 
-    def get_local_model(self, repo_id: str) -> dict[str, Any] | None:
+    def find_local_models(
+        self, repo_id: str, *, source: str | None = None
+    ) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            if source is None:
+                rows = connection.execute(
+                    "SELECT * FROM local_models WHERE repo_id = ? "
+                    "ORDER BY source = ? DESC, source ASC",
+                    (repo_id, SOURCE_HUGGINGFACE),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM local_models WHERE repo_id = ? AND source = ?",
+                    (repo_id, source),
+                ).fetchall()
+        return [self._decode_row(row) for row in rows]
+
+    def get_local_model(
+        self, repo_id: str, *, source: str = SOURCE_HUGGINGFACE
+    ) -> dict[str, Any] | None:
         with self.connect() as connection:
             row = connection.execute(
-                "SELECT * FROM local_models WHERE repo_id = ?", (repo_id,)
+                "SELECT * FROM local_models WHERE source = ? AND repo_id = ?",
+                (source, repo_id),
             ).fetchone()
         return self._decode_row(row)
 
@@ -1470,23 +1756,37 @@ class Database:
                 ((path,) for path in stale),
             )
 
-    def delete_local_model(self, repo_id: str) -> bool:
+    def update_local_model_relative_path(
+        self, source: str, repo_id: str, relative_path: str
+    ) -> None:
+        with self._write_lock, self.connect() as connection:
+            connection.execute(
+                "UPDATE local_models SET relative_path = ? "
+                "WHERE source = ? AND repo_id = ?",
+                (relative_path, source, repo_id),
+            )
+
+    def delete_local_model(
+        self, repo_id: str, *, source: str = SOURCE_HUGGINGFACE
+    ) -> bool:
         """Forget a local model record and its per-user visibility rows."""
         with self._write_lock, self.connect() as connection:
             cursor = connection.execute(
-                "DELETE FROM local_models WHERE repo_id = ?",
-                (repo_id,),
+                "DELETE FROM local_models WHERE source = ? AND repo_id = ?",
+                (source, repo_id),
             )
             removed = cursor.rowcount > 0
         return removed
 
-    def set_local_model_cached(self, repo_id: str, cached: bool) -> dict[str, Any] | None:
+    def set_local_model_cached(
+        self, repo_id: str, cached: bool, *, source: str = SOURCE_HUGGINGFACE
+    ) -> dict[str, Any] | None:
         with self._write_lock, self.connect() as connection:
             connection.execute(
-                "UPDATE local_models SET cached = ? WHERE repo_id = ?",
-                (int(cached), repo_id),
+                "UPDATE local_models SET cached = ? WHERE source = ? AND repo_id = ?",
+                (int(cached), source, repo_id),
             )
-        return self.get_local_model(repo_id)
+        return self.get_local_model(repo_id, source=source)
 
     def list_visible_local_models(
         self, user_id: str, query: str = ""
@@ -1507,6 +1807,7 @@ class Database:
                 FROM local_models
                 LEFT JOIN owned_repositories
                     ON owned_repositories.repo_id = local_models.repo_id
+                    AND owned_repositories.source = local_models.source
                 WHERE (
                     owned_repositories.id IS NULL
                     OR owned_repositories.owner_id = ?
@@ -1519,26 +1820,38 @@ class Database:
             ).fetchall()
         return [self._decode_row(row) for row in rows]
 
-    def get_visible_local_model(
+    def find_visible_local_models(
         self, user_id: str, repo_id: str
-    ) -> dict[str, Any] | None:
+    ) -> list[dict[str, Any]]:
         with self.connect() as connection:
-            row = connection.execute(
+            rows = connection.execute(
                 """
                 SELECT local_models.*
                 FROM local_models
                 LEFT JOIN owned_repositories
                     ON owned_repositories.repo_id = local_models.repo_id
+                    AND owned_repositories.source = local_models.source
                 WHERE local_models.repo_id = ?
                   AND (
                     owned_repositories.id IS NULL
                     OR owned_repositories.owner_id = ?
                     OR owned_repositories.visibility = 'shared'
                   )
+                ORDER BY local_models.source ASC
                 """,
                 (repo_id, user_id),
-            ).fetchone()
-        return self._decode_row(row)
+            ).fetchall()
+        return [self._decode_row(row) for row in rows]
+
+    def get_visible_local_model(
+        self, user_id: str, repo_id: str, *, source: str | None = None
+    ) -> dict[str, Any] | None:
+        rows = self.find_visible_local_models(user_id, repo_id)
+        if source is not None:
+            rows = [row for row in rows if row["source"] == source]
+        if len(rows) != 1:
+            return None
+        return rows[0]
 
     # Library query system: the facet rail is computed from the
     # actual library — counts over what this viewer can see, never
@@ -1562,6 +1875,7 @@ class Database:
             WHERE wm.user_id = ? AND wm.repo_id = local_models.repo_id
               AND COALESCE(wm.upstream_sha, '') <> '' AND wm.changed_at IS NOT NULL
               AND COALESCE(local_models.sha, '') <> wm.upstream_sha
+              AND wm.source = local_models.source
         ) THEN 0 ELSE 1 END""",
     }
 
@@ -1578,6 +1892,7 @@ class Database:
         library: str = "",
         location: str = "",
         storage: str = "",
+        source: str = "",
     ) -> list[dict[str, Any]]:
         column = self.LOCAL_MODEL_SORTS.get(sort)
         if column is None:
@@ -1607,13 +1922,15 @@ class Database:
         if favorited:
             clauses.append(
                 "EXISTS (SELECT 1 FROM saved_models sm "
-                "WHERE sm.user_id = ? AND sm.repo_id = local_models.repo_id)"
+                "WHERE sm.user_id = ? AND sm.repo_id = local_models.repo_id "
+                "AND sm.source = local_models.source)"
             )
             parameters.append(user_id)
         if watching:
             clauses.append(
                 "EXISTS (SELECT 1 FROM watched_models wm "
-                "WHERE wm.user_id = ? AND wm.repo_id = local_models.repo_id)"
+                "WHERE wm.user_id = ? AND wm.repo_id = local_models.repo_id "
+                "AND wm.source = local_models.source)"
             )
             parameters.append(user_id)
         if task:
@@ -1628,6 +1945,9 @@ class Database:
         if storage:
             clauses.append("local_models.storage_backend = ?")
             parameters.append(storage)
+        if source:
+            clauses.append("local_models.source = ?")
+            parameters.append(source)
         if sort == "state":
             parameters.append(user_id)
         with self.connect() as connection:
@@ -1635,6 +1955,7 @@ class Database:
                 "SELECT local_models.* FROM local_models "
                 "LEFT JOIN owned_repositories "
                 "ON owned_repositories.repo_id = local_models.repo_id "
+                "AND owned_repositories.source = local_models.source "
                 "WHERE " + " AND ".join(clauses) + " "
                 f"ORDER BY {column} {direction}, local_models.repo_id ASC",
                 parameters,
@@ -1669,13 +1990,17 @@ class Database:
                 SELECT local_models.pipeline_tag, local_models.library_name,
                        COALESCE(local_models.location, 'primary') AS location,
                        local_models.storage_backend,
+                       local_models.source,
                        EXISTS (SELECT 1 FROM saved_models sm
-                               WHERE sm.user_id = ? AND sm.repo_id = local_models.repo_id) AS favorited,
+                               WHERE sm.user_id = ? AND sm.repo_id = local_models.repo_id
+                               AND sm.source = local_models.source) AS favorited,
                        EXISTS (SELECT 1 FROM watched_models wm
-                               WHERE wm.user_id = ? AND wm.repo_id = local_models.repo_id) AS watching
+                               WHERE wm.user_id = ? AND wm.repo_id = local_models.repo_id
+                               AND wm.source = local_models.source) AS watching
                 FROM local_models
                 LEFT JOIN owned_repositories
                     ON owned_repositories.repo_id = local_models.repo_id
+                    AND owned_repositories.source = local_models.source
                 WHERE
                 """
                 + " AND ".join(clauses),
@@ -1702,6 +2027,7 @@ class Database:
             "libraries": bucket("library_name"),
             "locations": bucket("location"),
             "storage": bucket("storage_backend"),
+            "sources": bucket("source"),
         }
 
     def create_collection(self, record: dict[str, Any]) -> dict[str, Any]:
@@ -1751,16 +2077,19 @@ class Database:
         return cursor.rowcount > 0
 
     def save_model(self, record: dict[str, Any], collection_ids: list[str]) -> dict[str, Any]:
+        record = {**record, "source": record.get("source") or SOURCE_HUGGINGFACE}
         collection_ids = list(dict.fromkeys(collection_ids))
         with self._write_lock, self.connect() as connection:
             connection.execute(
                 """
                 INSERT INTO saved_models (
-                    id, user_id, repo_id, note, metadata_json, created_at, updated_at
+                    id, user_id, source, repo_id, note, metadata_json,
+                    created_at, updated_at
                 ) VALUES (
-                    :id, :user_id, :repo_id, :note, :metadata_json, :created_at, :updated_at
+                    :id, :user_id, :source, :repo_id, :note, :metadata_json,
+                    :created_at, :updated_at
                 )
-                ON CONFLICT(user_id, repo_id) DO UPDATE SET
+                ON CONFLICT(user_id, source, repo_id) DO UPDATE SET
                     note = excluded.note,
                     metadata_json = excluded.metadata_json,
                     updated_at = excluded.updated_at
@@ -1768,8 +2097,8 @@ class Database:
                 record,
             )
             row = connection.execute(
-                "SELECT id FROM saved_models WHERE user_id = ? AND repo_id = ?",
-                (record["user_id"], record["repo_id"]),
+                "SELECT id FROM saved_models WHERE user_id = ? AND source = ? AND repo_id = ?",
+                (record["user_id"], record["source"], record["repo_id"]),
             ).fetchone()
             saved_id = row["id"]
             connection.execute(
@@ -1794,7 +2123,7 @@ class Database:
                         for item in valid
                     ),
                 )
-        return self.get_saved_model(record["user_id"], record["repo_id"])
+        return self.get_saved_model(record["user_id"], record["repo_id"], source=record["source"])
 
     def _saved_collections(
         self,
@@ -1807,11 +2136,13 @@ class Database:
         ).fetchall()
         return [row["collection_id"] for row in rows]
 
-    def get_saved_model(self, user_id: str, repo_id: str) -> dict[str, Any] | None:
+    def get_saved_model(
+        self, user_id: str, repo_id: str, *, source: str = SOURCE_HUGGINGFACE
+    ) -> dict[str, Any] | None:
         with self.connect() as connection:
             row = connection.execute(
-                "SELECT * FROM saved_models WHERE user_id = ? AND repo_id = ?",
-                (user_id, repo_id),
+                "SELECT * FROM saved_models WHERE user_id = ? AND source = ? AND repo_id = ?",
+                (user_id, source, repo_id),
             ).fetchone()
             if not row:
                 return None
@@ -1853,31 +2184,37 @@ class Database:
                 results.append(item)
         return results
 
-    def saved_repo_ids(self, user_id: str) -> set[str]:
+    def saved_repo_ids(
+        self, user_id: str, *, source: str = SOURCE_HUGGINGFACE
+    ) -> set[str]:
         with self.connect() as connection:
             rows = connection.execute(
-                "SELECT repo_id FROM saved_models WHERE user_id = ?", (user_id,)
+                "SELECT repo_id FROM saved_models WHERE user_id = ? AND source = ?",
+                (user_id, source),
             ).fetchall()
         return {row["repo_id"] for row in rows}
 
-    def delete_saved_model(self, user_id: str, repo_id: str) -> bool:
+    def delete_saved_model(
+        self, user_id: str, repo_id: str, *, source: str = SOURCE_HUGGINGFACE
+    ) -> bool:
         with self._write_lock, self.connect() as connection:
             cursor = connection.execute(
-                "DELETE FROM saved_models WHERE user_id = ? AND repo_id = ?",
-                (user_id, repo_id),
+                "DELETE FROM saved_models WHERE user_id = ? AND source = ? AND repo_id = ?",
+                (user_id, source, repo_id),
             )
         return cursor.rowcount > 0
 
     def create_owned_repository(self, record: dict[str, Any]) -> dict[str, Any]:
+        record = {**record, "source": record.get("source") or SOURCE_USER_UPLOAD}
         with self._write_lock, self.connect() as connection:
             connection.execute(
                 """
                 INSERT INTO owned_repositories (
-                    id, owner_id, repo_id, description, visibility, status,
-                    created_at, updated_at
+                    id, owner_id, source, repo_id, description, visibility,
+                    status, created_at, updated_at
                 ) VALUES (
-                    :id, :owner_id, :repo_id, :description, :visibility, :status,
-                    :created_at, :updated_at
+                    :id, :owner_id, :source, :repo_id, :description, :visibility,
+                    :status, :created_at, :updated_at
                 )
                 """,
                 record,
@@ -1885,7 +2222,8 @@ class Database:
         return self.get_owned_repository(record["repo_id"], record["owner_id"])
 
     def get_owned_repository(
-        self, repo_id: str, owner_id: str | None = None
+        self, repo_id: str, owner_id: str | None = None,
+        *, source: str = SOURCE_USER_UPLOAD,
     ) -> dict[str, Any] | None:
         with self.connect() as connection:
             if owner_id:
@@ -1895,9 +2233,9 @@ class Database:
                            users.display_name AS owner_display_name
                     FROM owned_repositories
                     JOIN users ON users.id = owned_repositories.owner_id
-                    WHERE repo_id = ? AND owner_id = ?
+                    WHERE source = ? AND repo_id = ? AND owner_id = ?
                     """,
-                    (repo_id, owner_id),
+                    (source, repo_id, owner_id),
                 ).fetchone()
             else:
                 row = connection.execute(
@@ -1906,13 +2244,14 @@ class Database:
                            users.display_name AS owner_display_name
                     FROM owned_repositories
                     JOIN users ON users.id = owned_repositories.owner_id
-                    WHERE repo_id = ?
+                    WHERE source = ? AND repo_id = ?
                     """,
-                    (repo_id,),
+                    (source, repo_id),
                 ).fetchone()
         return dict(row) if row else None
 
     def list_owned_repositories(self, user_id: str) -> list[dict[str, Any]]:
+        # All owned repositories are user uploads today.
         with self.connect() as connection:
             rows = connection.execute(
                 """
@@ -1922,7 +2261,9 @@ class Database:
                        local_models.modified_at
                 FROM owned_repositories
                 JOIN users ON users.id = owned_repositories.owner_id
-                LEFT JOIN local_models ON local_models.repo_id = owned_repositories.repo_id
+                LEFT JOIN local_models
+                    ON local_models.repo_id = owned_repositories.repo_id
+                    AND local_models.source = owned_repositories.source
                 WHERE owner_id = ? OR visibility = 'shared'
                 ORDER BY owned_repositories.updated_at DESC
                 """,
@@ -1938,31 +2279,36 @@ class Database:
             for key, value in changes.items()
             if key in {"description", "visibility", "status", "updated_at"}
         }
+        source = SOURCE_USER_UPLOAD
         if not allowed:
-            return self.get_owned_repository(repo_id, owner_id)
+            return self.get_owned_repository(repo_id, owner_id, source=source)
         assignments = ", ".join(f"{key} = :{key}" for key in allowed)
-        parameters = {**allowed, "repo_id": repo_id, "owner_id": owner_id}
+        parameters = {**allowed, "source": source, "repo_id": repo_id, "owner_id": owner_id}
         with self._write_lock, self.connect() as connection:
             connection.execute(
                 f"""
                 UPDATE owned_repositories SET {assignments}
-                WHERE repo_id = :repo_id AND owner_id = :owner_id
+                WHERE source = :source AND repo_id = :repo_id AND owner_id = :owner_id
                 """,
                 parameters,
             )
-        return self.get_owned_repository(repo_id, owner_id)
+        return self.get_owned_repository(repo_id, owner_id, source=source)
 
     def delete_owned_repository(self, repo_id: str, owner_id: str) -> bool:
+        source = SOURCE_USER_UPLOAD
         with self._write_lock, self.connect() as connection:
             owned = connection.execute(
-                "SELECT 1 FROM owned_repositories WHERE repo_id = ? AND owner_id = ?",
-                (repo_id, owner_id),
+                "SELECT 1 FROM owned_repositories WHERE source = ? AND repo_id = ? AND owner_id = ?",
+                (source, repo_id, owner_id),
             ).fetchone()
             if not owned:
                 return False
             cursor = connection.execute(
-                "DELETE FROM owned_repositories WHERE repo_id = ? AND owner_id = ?",
-                (repo_id, owner_id),
+                "DELETE FROM owned_repositories WHERE source = ? AND repo_id = ? AND owner_id = ?",
+                (source, repo_id, owner_id),
             )
-            connection.execute("DELETE FROM local_models WHERE repo_id = ?", (repo_id,))
+            connection.execute(
+                "DELETE FROM local_models WHERE source = ? AND repo_id = ?",
+                (source, repo_id),
+            )
         return cursor.rowcount > 0

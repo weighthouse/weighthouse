@@ -8,7 +8,8 @@ import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .config import Settings, validate_repo_id
+from .config import Settings, repository_path, validate_repo_id
+from .sources import SOURCE_USER_UPLOAD
 from .database import Database
 from .indexer import LocalModelIndexer, directory_stats, utc_now
 from .library_files import PART_SUFFIX
@@ -61,14 +62,9 @@ class UploadManager:
         self._write_lock = threading.RLock()
 
     def _repository_root(self, repo_id: str) -> Path:
-        validated = validate_repo_id(repo_id)
-        target = (self.settings.model_storage / validated).resolve()
-        if (
-            self.settings.model_storage != target
-            and self.settings.model_storage not in target.parents
-        ):
-            raise ValueError("Repository path escapes configured model storage.")
-        return target
+        return repository_path(
+            repo_id, self.settings.model_storage, source=SOURCE_USER_UPLOAD
+        )
 
     def _owned(self, repo_id: str, user_id: str) -> dict[str, Any]:
         repository = self.database.get_owned_repository(repo_id, user_id)
@@ -224,7 +220,7 @@ class UploadManager:
                 "file_count": file_count,
             }
             write_manifest(root, manifest)
-            self.model_storage.sync_repository(repo_id, root)
+            self.model_storage.sync_repository(repo_id, root, source=SOURCE_USER_UPLOAD)
             self.indexer.index_path(root)
             updated = self.database.update_owned_repository(
                 repo_id, user_id, status="ready", updated_at=completed

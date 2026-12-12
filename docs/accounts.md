@@ -14,12 +14,13 @@ The Uploads workspace creates repositories under the signed-in account's name:
 
 ```text
 models/
-  your-username/
-    your-repository/
-      .modelmanifest.json
-      config.json
-      model.safetensors
-      ...
+  user-upload/
+    your-username/
+      your-repository/
+        .modelmanifest.json
+        config.json
+        model.safetensors
+        ...
 ```
 
 Model files stay in the model mount, not in the metadata database.

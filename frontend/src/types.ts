@@ -23,6 +23,27 @@ export interface LibraryDbHealth {
   legacy_bytes: number | null
 }
 
+export interface SourceProfileCapabilities {
+  trending_sort: boolean
+  num_parameters_filter: boolean
+  apps_filter: boolean
+  native_param_counts: boolean
+  security_status: boolean
+  downloads_all_time: boolean
+  default_revision: string
+}
+
+export interface SourceProfile {
+  id: string
+  provider: string
+  display_name: string
+  endpoint: string | null
+  enabled: boolean
+  primary: boolean
+  token_configured: boolean
+  capabilities: SourceProfileCapabilities
+}
+
 export interface Health {
   status: string
   app: string
@@ -38,6 +59,9 @@ export interface Health {
   max_upload_size_bytes: number
   runtime_target_count: number
   runtime_api_token_configured: boolean
+  sources?: SourceProfile[]
+  primary_source?: string
+  layout_migration_pending?: boolean
 }
 
 export interface User {
@@ -85,6 +109,7 @@ export interface AgentKeyEvent {
 
 export interface WatchRecord {
   repo_id: string
+  source?: string
   watched_since: string
   checked_at: string | null
   change_detected_at: string | null
@@ -150,6 +175,7 @@ export interface HubModel {
   quant_count?: number | null
   local?: boolean
   saved?: boolean
+  source?: string
 }
 
 export interface HubModelDetails extends HubModel {
@@ -159,6 +185,8 @@ export interface HubModelDetails extends HubModel {
   security_status?: unknown
   source_url: string
   model_card?: string | null
+  file_count?: number
+  siblings?: { source: string; size_bytes: number; sha?: string | null }[]
 }
 
 export type DownloadMode = 'full' | 'safetensors' | 'gguf' | 'metadata' | 'custom'
@@ -168,6 +196,7 @@ export interface DownloadJob {
   queued_at?: string | null
   id: string
   repo_id: string
+  source?: string
   revision: string
   status: 'queued' | 'preparing' | 'downloading' | 'paused' | 'complete' | 'failed' | 'cancelled'
   total_bytes: number
@@ -186,10 +215,12 @@ export interface DownloadJob {
   created_at: string
   updated_at: string
   completed_at?: string | null
+  sibling_notice?: string | null
 }
 
 export interface LocalModel {
   repo_id: string
+  source?: string
   relative_path: string
   size_bytes: number
   file_count: number
@@ -256,6 +287,7 @@ export interface LibraryFacets {
   libraries: FacetBucket[]
   locations: FacetBucket[]
   storage: FacetBucket[]
+  sources: FacetBucket[]
 }
 
 export interface LocalFile {
@@ -270,6 +302,7 @@ export interface LocalModelDetails {
   files: LocalFile[]
   unsafe_file_count: number
   truncated: boolean
+  siblings?: { source: string; size_bytes: number; sha?: string | null }[]
 }
 
 // The card is pinned to the copy's on-disk sha (D17): card text may be
@@ -353,6 +386,7 @@ export interface Collection {
 export interface SavedModel {
   id: string
   repo_id: string
+  source?: string
   note: string
   metadata: {
     author?: string | null

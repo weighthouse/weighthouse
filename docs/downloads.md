@@ -28,6 +28,8 @@ Weighthouse checks for access to the model before starting a download.
 
 The token is read by the backend only. It is never returned by the API or sent to the browser.
 
+For ModelScope access terms and `MODELSCOPE_API_TOKEN`, see [Sources](sources.md).
+
 ## Revisions
 
 Add a revision to a download to pin something other than `main` — a branch name, tag, or commit hash.

@@ -70,7 +70,7 @@ export function sortHubPage(models: HubModel[], sort: HubPageSort, order: SortOr
 export type Density = 'cards' | 'rows'
 
 export type BooleanFacet = 'favorited' | 'watching'
-export type ValueFacet = 'task' | 'library' | 'location' | 'storage'
+export type ValueFacet = 'task' | 'library' | 'location' | 'storage' | 'source'
 
 export interface LibraryQuery {
   query: string
@@ -82,6 +82,7 @@ export interface LibraryQuery {
   library: string
   location: string
   storage: string
+  source: string
 }
 
 export const defaultLibraryQuery: LibraryQuery = {
@@ -94,6 +95,7 @@ export const defaultLibraryQuery: LibraryQuery = {
   library: '',
   location: '',
   storage: '',
+  source: '',
 }
 
 // Text columns read better rising; sizes and timestamps read better
@@ -123,6 +125,7 @@ export function libraryQuerySearchParams(query: LibraryQuery): URLSearchParams {
   if (query.library) params.set('library', query.library)
   if (query.location) params.set('location', query.location)
   if (query.storage) params.set('storage', query.storage)
+  if (query.source) params.set('source', query.source)
   return params
 }
 
@@ -166,7 +169,7 @@ export function parseLibraryQuery(search: string | URLSearchParams): LibraryQuer
   if (order === 'asc' || order === 'desc') query.order = order
   query.favorited = params.get('favorited') === 'true'
   query.watching = params.get('watching') === 'true'
-  for (const key of ['task', 'library', 'location', 'storage'] as const) {
+  for (const key of ['task', 'library', 'location', 'storage', 'source'] as const) {
     const value = params.get(key)
     if (value) query[key] = value
   }
@@ -181,11 +184,12 @@ export function hasActiveFacets(query: LibraryQuery): boolean {
     || Boolean(query.library)
     || Boolean(query.location)
     || Boolean(query.storage)
+    || Boolean(query.source)
   )
 }
 
 export function clearFacets(query: LibraryQuery): LibraryQuery {
-  return { ...query, favorited: false, watching: false, task: '', library: '', location: '', storage: '' }
+  return { ...query, favorited: false, watching: false, task: '', library: '', location: '', storage: '', source: '' }
 }
 
 // Per-user preferences (D15): density is the user's, stored in the
@@ -214,6 +218,7 @@ export interface UserPreferences {
   // current defaults (new default-on columns appear) until the user's
   // next toggle persists the merged set.
   columns_version?: number
+  explore?: ExplorePrefs
   [key: string]: unknown
 }
 
@@ -255,6 +260,46 @@ export function withColumns(
   // Writing any column set stamps the registry era, so the one-time
   // default-merge above stops applying to this account.
   return { ...base, columns, columns_version: COLUMNS_VERSION }
+}
+
+// The Explore filter basket: catalog source, upstream sort, and the
+// sidebar filters. Stored as one object so clearing a filter persists as
+// its absence, never as a reset to the deployment default.
+export interface ExplorePrefs {
+  source?: string
+  sort?: string
+  task?: string
+  library?: string
+  parameters?: string
+}
+
+const EXPLORE_KEYS = ['source', 'sort', 'task', 'library', 'parameters'] as const
+
+export function exploreOf(
+  preferences: UserPreferences | null | undefined,
+): ExplorePrefs {
+  const stored = preferences?.explore
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {}
+  const out: ExplorePrefs = {}
+  for (const key of EXPLORE_KEYS) {
+    const value = (stored as Record<string, unknown>)[key]
+    if (typeof value === 'string' && value) out[key] = value
+  }
+  return out
+}
+
+export function withExplore(
+  preferences: UserPreferences | null | undefined,
+  patch: ExplorePrefs,
+): UserPreferences {
+  const base = { ...(preferences || {}) }
+  const merged = { ...exploreOf(preferences), ...patch }
+  for (const key of EXPLORE_KEYS) {
+    if (merged[key] === '') delete merged[key]
+  }
+  if (Object.keys(merged).length === 0) delete base.explore
+  else base.explore = merged
+  return base
 }
 
 export function densityOf(preferences: UserPreferences | null | undefined): Density {

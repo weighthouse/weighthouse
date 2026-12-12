@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import pytest
 
 from app.config import Settings
-from app.hub_service import HubService, _parameter_count
+from app.providers.huggingface import HuggingFaceSource as HubService
+from app.providers.huggingface import _parameter_count
 
 
 def _info(repo_id: str, siblings=(), safetensors=None):

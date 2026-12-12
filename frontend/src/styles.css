@@ -1933,3 +1933,53 @@ button:disabled { cursor: not-allowed; opacity: 0.6; }
 .card-document { margin-top: 4px; }
 /* Empty states must span the whole grid they land in. */
 .matrix-grid > .empty-state, .rows-view > .empty-state { grid-column: 1 / -1; }
+
+/* The source pill: one neutral chip naming the upstream a copy or a
+   catalog entry came from. Tones are quiet tints; the label carries
+   the information. */
+.source-pill {
+  min-height: 18px; padding: 1px 6px; display: inline-flex; align-items: center;
+  border: 1px solid var(--border); border-radius: 9px; background: var(--chip, rgba(127, 127, 127, 0.08));
+  color: var(--text-muted); font-size: 9px; font-weight: 700; letter-spacing: 0.06em;
+  text-transform: uppercase; white-space: nowrap;
+}
+.source-pill.huggingface { border-color: color-mix(in oklch, #f7b731 38%, var(--border)); color: #b07814; }
+.source-pill.modelscope { border-color: color-mix(in oklch, #38bdf8 40%, var(--border)); color: #0e7490; }
+.source-pill.upload { border-color: color-mix(in oklch, #a78bfa 40%, var(--border)); color: #6d28d9; }
+.matrix-card .source-pill, .rows-view .source-pill, .library-row .source-pill { flex: none; }
+
+/* The Explore source switcher: a two-option segmented control that only
+   appears when the deployment serves more than one source. */
+.source-switch {
+  display: inline-flex; align-items: center; gap: 2px; padding: 3px;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--panel, rgba(127, 127, 127, 0.06));
+}
+.source-switch button {
+  min-height: 28px; padding: 0 12px; border: 0; border-radius: 6px; background: transparent;
+  color: var(--text-muted); cursor: pointer; font-size: 11px; font-weight: 600; white-space: nowrap;
+}
+.source-switch button.on { background: var(--brand-primary); color: var(--on-brand); }
+.source-switch button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* The admin-only storage-migration banner. */
+.migration-banner {
+  grid-column: 1 / -1;
+  display: flex; align-items: center; gap: 10px; margin-bottom: 14px; padding: 11px 14px;
+  border: 1px solid color-mix(in oklch, var(--danger) 35%, var(--border)); border-radius: 6px;
+  background: color-mix(in oklch, var(--danger) 8%, transparent); color: var(--text);
+  font-size: 12px; line-height: 1.45;
+}
+.migration-banner code {
+  padding: 1px 5px; border-radius: 4px; background: rgba(0, 0, 0, 0.16);
+  font-size: 11px; white-space: nowrap;
+}
+
+/* The sibling hint: where else this repository already lives. */
+.sibling-hint {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 0 0 14px; padding: 8px 12px;
+  border: 1px dashed color-mix(in oklch, var(--brand-warm) 45%, var(--border));
+  border-radius: 6px; color: var(--text-muted); font-size: 12px;
+}
+.sibling-link { display: inline-flex; align-items: center; gap: 6px; }
+.download-title-line { display: flex; align-items: center; gap: 8px; }

@@ -249,7 +249,7 @@ def test_planner_run_writes_versioned_manifest_with_selection(tmp_path):
 
     assert finished["status"] == "complete"
     manifest = json.loads(
-        (manager.settings.model_storage / "acme" / "tiny" / MANIFEST_FILENAME).read_text(
+        (manager.settings.model_storage / "huggingface" / "acme" / "tiny" / MANIFEST_FILENAME).read_text(
             encoding="utf-8"
         )
     )

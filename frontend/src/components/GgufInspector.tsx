@@ -8,11 +8,12 @@ interface GgufInspectorProps {
   repoId: string
   revision: string
   files: HubFile[]
+  source?: string
 }
 
 const TENSOR_PAGE_SIZE = 200
 
-export function GgufInspector({ repoId, revision, files }: GgufInspectorProps) {
+export function GgufInspector({ repoId, revision, files, source }: GgufInspectorProps) {
   const [selectedPath, setSelectedPath] = useState(files[0]?.path || '')
   const [inspection, setInspection] = useState<GgufInspection | null>(null)
   const [error, setError] = useState('')
@@ -33,7 +34,7 @@ export function GgufInspector({ repoId, revision, files }: GgufInspectorProps) {
     setLoading(true)
     setQuery('')
     setVisibleCount(TENSOR_PAGE_SIZE)
-    inspectGguf(repoId, revision, selectedFile)
+    inspectGguf(repoId, revision, selectedFile, source)
       .then((result) => {
         if (!ignore) setInspection(result)
       })

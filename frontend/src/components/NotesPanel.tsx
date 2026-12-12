@@ -6,6 +6,8 @@ import type { ModelNote, User } from '../types'
 
 interface NotesPanelProps {
   repoId: string
+  // The copy this thread hangs on; ambiguous copies require it.
+  source?: string
   user: User
   onToast: (message: string, tone?: 'success' | 'error') => void
 }
@@ -13,7 +15,7 @@ interface NotesPanelProps {
 // D14: one thread per copy. The author's entries are private until the
 // author shares the thread; shared entries carry their author's name;
 // the admin sees everything and edits only their own words.
-export function NotesPanel({ repoId, user, onToast }: NotesPanelProps) {
+export function NotesPanel({ repoId, source, user, onToast }: NotesPanelProps) {
   const [notes, setNotes] = useState<ModelNote[]>([])
   const [loaded, setLoaded] = useState(false)
   const [draft, setDraft] = useState('')
@@ -50,7 +52,7 @@ export function NotesPanel({ repoId, user, onToast }: NotesPanelProps) {
 
   async function reload() {
     try {
-      setNotes((await api.modelNotes(repoId)).items)
+      setNotes((await api.modelNotes(repoId, source)).items)
     } catch {
       // The stale list stays on screen; the page shows hard errors elsewhere.
     }
@@ -74,7 +76,7 @@ export function NotesPanel({ repoId, user, onToast }: NotesPanelProps) {
     const body = draft.trim()
     if (!body) return
     await act(async () => {
-      await api.createModelNote(repoId, body)
+      await api.createModelNote(repoId, body, source)
       setDraft('')
       onToast('Note added (private until you share it).')
     }, 'Could not add the note.')
@@ -84,7 +86,7 @@ export function NotesPanel({ repoId, user, onToast }: NotesPanelProps) {
     const body = editDraft.trim()
     if (!body) return
     await act(async () => {
-      await api.editModelNote(repoId, note.id, body)
+      await api.editModelNote(repoId, note.id, body, source)
       setEditingId(null)
       setEditDraft('')
     }, 'Could not save the note.')
@@ -93,7 +95,7 @@ export function NotesPanel({ repoId, user, onToast }: NotesPanelProps) {
   async function remove(note: ModelNote) {
     if (!window.confirm('Delete this note? This cannot be undone.')) return
     await act(async () => {
-      await api.deleteModelNote(repoId, note.id)
+      await api.deleteModelNote(repoId, note.id, source)
     }, 'Could not delete the note.')
   }
 
@@ -177,7 +179,7 @@ export function NotesPanel({ repoId, user, onToast }: NotesPanelProps) {
                     type="button"
                     className="note-action"
                     disabled={busy}
-                    onClick={() => act(() => api.pinModelNote(repoId, note.id, !note.pinned), 'Could not change the pin.')}
+                    onClick={() => act(() => api.pinModelNote(repoId, note.id, !note.pinned, source), 'Could not change the pin.')}
                     title={note.pinned ? 'Release this pin' : 'Pin this note (releases your other pin on this model)'}
                     aria-pressed={note.pinned}
                   >
@@ -187,7 +189,7 @@ export function NotesPanel({ repoId, user, onToast }: NotesPanelProps) {
                     type="button"
                     className={`note-action${note.shared ? ' on' : ''}`}
                     disabled={busy}
-                    onClick={() => act(() => api.shareModelNotes(repoId, note.id, !note.shared), 'Could not change sharing.')}
+                    onClick={() => act(() => api.shareModelNotes(repoId, note.id, !note.shared, source), 'Could not change sharing.')}
                     title={note.shared ? 'Unshare your whole thread on this model' : 'Share your whole thread with members'}
                     aria-pressed={note.shared}
                   >

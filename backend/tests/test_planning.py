@@ -210,7 +210,7 @@ def test_queue_freezes_a_plan_and_records_selected_bytes(tmp_path):
         )
 
         @staticmethod
-        def model_details(repo_id: str, revision: str):
+        def model_details(repo_id: str, revision: str, **kwargs):
             assert revision == "main"
             return {
                 "sha": "sha-abc",
@@ -274,7 +274,7 @@ def test_queue_rejects_gguf_mode_without_a_file(tmp_path):
         )
 
         @staticmethod
-        def model_details(repo_id: str, revision: str):
+        def model_details(repo_id: str, revision: str, **kwargs):
             return {"sha": "sha-abc"}
 
     settings = Hub.settings
@@ -310,7 +310,7 @@ def _retry_manager(tmp_path, enable_xet: bool = False):
         )
 
         @staticmethod
-        def model_details(repo_id: str, revision: str):
+        def model_details(repo_id: str, revision: str, **kwargs):
             return {
                 "sha": "sha-abc",
                 "pipeline_tag": "text-generation",
@@ -420,7 +420,7 @@ def test_worker_command_pins_sha_and_worker_count(tmp_path):
         "revision": "main",
         "payload": json.loads(row["payload_json"]),
     }
-    command = manager._worker_command(download, manager.settings.model_storage / "acme" / "tiny")
+    command = manager._worker_command(download, manager.settings.model_storage / "huggingface" / "acme" / "tiny")
 
     revision_index = command.index("--revision") + 1
     assert command[revision_index] == "sha-abc"
@@ -436,7 +436,7 @@ def test_worker_command_falls_back_to_requested_revision_without_plan(tmp_path):
     manager, database, _ = _retry_manager(tmp_path)
     command = manager._worker_command(
         {"repo_id": "acme/tiny", "revision": "main", "payload": {}},
-        manager.settings.model_storage / "acme" / "tiny",
+        manager.settings.model_storage / "huggingface" / "acme" / "tiny",
     )
     revision_index = command.index("--revision") + 1
     assert command[revision_index] == "main"
@@ -737,7 +737,7 @@ def test_plan_records_upstream_blob_ids_for_tracking(tmp_path):
 
     assert finished["status"] == "complete"
     manifest = json.loads(
-        (manager.settings.model_storage / "acme" / "tiny" / MANIFEST_FILENAME).read_text(
+        (manager.settings.model_storage / "huggingface" / "acme" / "tiny" / MANIFEST_FILENAME).read_text(
             encoding="utf-8"
         )
     )

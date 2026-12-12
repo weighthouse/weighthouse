@@ -184,6 +184,7 @@ export type SurfaceTab = 'card' | 'files' | 'gguf' | 'updates'
 // the revision recorded on disk, so the card and the file list describe
 // what the library actually holds, not the Hub's current state.
 export function LibrarySurface({
+  source,
   repoId,
   details,
   tab,
@@ -192,6 +193,7 @@ export function LibrarySurface({
   autoCheckKey = 0,
 }: {
   repoId: string
+  source?: string
   details: LocalModelDetails
   tab: SurfaceTab
   onToast: (message: string, tone?: 'success' | 'error') => void
@@ -225,7 +227,7 @@ export function LibrarySurface({
     setUpdateError('')
     if (!repoId) return
     api
-      .localModelCard(repoId)
+      .localModelCard(repoId, source)
       .then((payload) => {
         if (!ignore) setCard(payload)
       })
@@ -239,7 +241,7 @@ export function LibrarySurface({
     setUpdatePhase('checking')
     setUpdateError('')
     try {
-      const nextDiff = await api.localModelUpdates(repoId)
+      const nextDiff = await api.localModelUpdates(repoId, source)
       setDiff(nextDiff)
       setPicked(new Set(applyableUpdateRows(nextDiff).map((row) => row.path)))
       setUpdatePhase('ready')
@@ -256,7 +258,7 @@ export function LibrarySurface({
     setUpdatePhase('applying')
     setUpdateError('')
     try {
-      await api.applyLocalModelUpdates(repoId, [...picked])
+      await api.applyLocalModelUpdates(repoId, [...picked], source)
       onToast(`Update queued for ${repoId}.`)
       onChanged?.()
       setDiff(null)
@@ -462,6 +464,7 @@ export function LibrarySurface({
 // "Verify" and "Move…" arrive as intents so the right control acts at
 // once. Everything the console column held lives here, full width.
 export function LibraryConsole({
+  source,
   repoId,
   details,
   refreshDetails,
@@ -473,6 +476,7 @@ export function LibraryConsole({
   intent = null,
 }: {
   repoId: string
+  source?: string
   details: LocalModelDetails
   refreshDetails: (repoId: string) => void
   onChanged?: () => void
@@ -604,11 +608,11 @@ export function LibraryConsole({
     setError('')
     try {
       if (details.model.cached) {
-        await api.evictLocalModelCache(details.model.repo_id)
+        await api.evictLocalModelCache(details.model.repo_id, source)
         refreshDetails(details.model.repo_id)
         onToast(`${details.model.repo_id} is now stored in S3 only.`)
       } else {
-        await api.restoreLocalModel(details.model.repo_id)
+        await api.restoreLocalModel(details.model.repo_id, source)
         refreshDetails(details.model.repo_id)
         onToast(`${details.model.repo_id} was restored to the local cache.`)
       }
@@ -626,7 +630,7 @@ export function LibraryConsole({
     setDeletePhase('loading')
     setDeleteError('')
     try {
-      const plan = await api.localModelDeletionPlan(details.model.repo_id)
+      const plan = await api.localModelDeletionPlan(details.model.repo_id, source)
       setDeletion(plan)
       setDeletePicked(new Set())
       setDeletePhase('ready')
@@ -641,7 +645,7 @@ export function LibraryConsole({
     if (!deletion || deletePicked.size === 0) return
     setDeleteError('')
     try {
-      const summary = await api.deleteLocalModelFiles(details.model.repo_id, [...deletePicked])
+      const summary = await api.deleteLocalModelFiles(details.model.repo_id, [...deletePicked], source)
       onToast(
         `Removed ${summary.deleted.length} item${summary.deleted.length === 1 ? '' : 's'} and freed ${formatBytes(summary.freed_bytes)}.`,
       )
@@ -662,7 +666,7 @@ export function LibraryConsole({
     setVerifyPhase('checking')
     setVerifyError('')
     try {
-      const report = await api.verifyLocalModel(details.model.repo_id)
+      const report = await api.verifyLocalModel(details.model.repo_id, source)
       setVerifyReport(report)
       setVerifyPhase('ready')
     } catch (reason) {
@@ -677,7 +681,7 @@ export function LibraryConsole({
     setMoving(true)
     setMoveError('')
     try {
-      const result = await api.moveLocalModel(details.model.repo_id, selectedMoveDestination)
+      const result = await api.moveLocalModel(details.model.repo_id, selectedMoveDestination, source)
       onToast(`${details.model.repo_id} is now stored on ${result.moved_to}.`)
       refreshDetails(details.model.repo_id)
       setMoveDestination('')
@@ -722,7 +726,7 @@ export function LibraryConsole({
     if (!copyDeletionConfirmed(deletion, deleteConfirm)) return
     setDeleteError('')
     try {
-      await api.deleteLocalModel(details.model.repo_id, deleteConfirm.trim())
+      await api.deleteLocalModel(details.model.repo_id, deleteConfirm.trim(), source)
       onToast(`${details.model.repo_id} was removed from the library.`)
       onChanged?.()
       onDeleted?.()
@@ -741,6 +745,7 @@ export function LibraryConsole({
       const job = await api.loadRuntime(runtimeTargetId, {
         repo_id: details.model.repo_id,
         runtime_model_name: runtimeModelName.trim(),
+        source,
         ...(runtimeSourceFile ? { source_file: runtimeSourceFile } : {}),
       })
       setRuntimeJob(job)

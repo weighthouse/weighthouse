@@ -33,11 +33,16 @@ import {
   rowsGridTemplate,
 } from './RepositoryRows'
 import { useNavigate } from 'react-router-dom'
+import { SourceBadge } from './SourceBadge'
 import { useScrollMemory } from '../useScrollMemory'
 import { WATCH_SORTS, sortWatchRows, watchLocation as copyLocation, type WatchSort } from '../watchQuery'
 
 type ToastHandler = (message: string, tone?: 'success' | 'error') => void
 type GroupId = 'attention' | 'current' | 'unchecked'
+
+function rowKey(row: WatchRecord): string {
+  return `${row.source ?? 'huggingface'}:${row.repo_id}`
+}
 
 const GROUPS: { id: GroupId; title: string }[] = [
   { id: 'attention', title: 'Needs attention' },
@@ -117,19 +122,19 @@ export function WatchedPage({ onToast }: { onToast: ToastHandler }) {
   }
 
   function openReview(row: WatchRecord) {
-    if (expanded === row.repo_id) {
+    if (expanded === rowKey(row)) {
       setExpanded(null)
       setDiff(null)
       setReviewError('')
       return
     }
-    setExpanded(row.repo_id)
+    setExpanded(rowKey(row))
     setDiff(null)
     setReviewError('')
     setPicked(new Set())
     setReviewPhase('loading')
     api
-      .localModelUpdates(row.repo_id)
+      .localModelUpdates(row.repo_id, row.source)
       .then((payload) => {
         setDiff(payload)
         // Every applyable file is picked by default.
@@ -152,9 +157,9 @@ export function WatchedPage({ onToast }: { onToast: ToastHandler }) {
 
   async function unwatch(row: WatchRecord) {
     try {
-      await api.unwatchModel(row.repo_id)
+      await api.unwatchModel(row.repo_id, row.source)
       onToast(`${row.repo_id} is no longer watched.`)
-      if (expanded === row.repo_id) setExpanded(null)
+      if (expanded === rowKey(row)) setExpanded(null)
       load()
     } catch (reason) {
       onToast(reason instanceof Error ? reason.message : 'Unable to unwatch.', 'error')
@@ -163,7 +168,7 @@ export function WatchedPage({ onToast }: { onToast: ToastHandler }) {
 
   async function markSeen(row: WatchRecord) {
     try {
-      await api.markWatchSeen(row.repo_id)
+      await api.markWatchSeen(row.repo_id, row.source)
       onToast(`${row.repo_id} acknowledged.`)
       load()
     } catch (reason) {
@@ -177,7 +182,7 @@ export function WatchedPage({ onToast }: { onToast: ToastHandler }) {
     if (paths.length === 0) return
     setApplying(true)
     try {
-      await api.applyLocalModelUpdates(row.repo_id, paths)
+      await api.applyLocalModelUpdates(row.repo_id, paths, row.source)
       onToast(`Update queued for ${row.repo_id}.`)
       setExpanded(null)
       setDiff(null)
@@ -283,7 +288,7 @@ export function WatchedPage({ onToast }: { onToast: ToastHandler }) {
               type="button"
               className="download-button compact"
               onClick={() => openReview(row)}
-              aria-expanded={expanded === row.repo_id}
+              aria-expanded={expanded === rowKey(row)}
             >
               Review diff
             </button>
@@ -301,22 +306,23 @@ export function WatchedPage({ onToast }: { onToast: ToastHandler }) {
     }
 
     return (
-      <div key={row.repo_id}>
+      <div key={rowKey(row)}>
         <div
           className="row clickable-row"
           role="button"
           tabIndex={0}
-          onClick={() => navigate(modelHref(row.repo_id))}
+          onClick={() => navigate(modelHref(row.repo_id, row.source))}
           onKeyDown={(event) => {
             if (event.key === 'Enter' || event.key === ' ') {
               event.preventDefault()
-              navigate(modelHref(row.repo_id))
+              navigate(modelHref(row.repo_id, row.source))
             }
           }}
         >
           <span className="c-name">
             {owner !== row.repo_id && <span className="org">{owner}/</span>}
             {name}
+            <SourceBadge source={row.source} initials />
           </span>
           {WATCHED_COLUMNS.filter((column) => visible.includes(column.id)).map((column) => (
             <span key={column.id} className={`c-${column.id}${column.align === 'right' ? ' right' : ''}`}>
@@ -325,7 +331,7 @@ export function WatchedPage({ onToast }: { onToast: ToastHandler }) {
           ))}
           {cells.actions}
         </div>
-        {expanded === row.repo_id && (
+        {expanded === rowKey(row) && (
           <div className="diff-panel-row" onClick={(event) => event.stopPropagation()}>
             {reviewPhase === 'loading' && (
               <div className="diff-loading">

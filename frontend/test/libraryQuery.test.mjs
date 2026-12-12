@@ -8,6 +8,8 @@ import {
   COLUMNS_VERSION,
   defaultLibraryQuery,
   densityOf,
+  exploreOf,
+  withExplore,
   familiesOf,
   familyOf,
   hasActiveFacets,
@@ -289,4 +291,44 @@ test('State sorting puts copies first, then gated models, then blank states and 
   const query = setSort(defaultLibraryQuery, 'state')
   assert.equal(query.order, 'asc')
   assert.deepEqual(parseLibraryQuery(libraryQuerySignature(query)), query)
+})
+
+test('explore basket round-trips through preferences', () => {
+  const stored = withExplore({}, { source: 'modelscope', sort: 'downloads', task: 'text-generation' })
+  assert.deepEqual(exploreOf(stored), {
+    source: 'modelscope',
+    sort: 'downloads',
+    task: 'text-generation',
+  })
+})
+
+test('clearing a filter removes the key, keeping the rest', () => {
+  const stored = withExplore({}, { source: 'modelscope', sort: 'likes' })
+  const cleared = withExplore(stored, { sort: '' })
+  assert.deepEqual(exploreOf(cleared), { source: 'modelscope' })
+})
+
+test('clearing the last value removes the basket entirely', () => {
+  const stored = withExplore({}, { source: 'modelscope' })
+  const cleared = withExplore(stored, { source: '' })
+  assert.equal('explore' in cleared, false)
+})
+
+test('the explore basket never drops unrelated preferences', () => {
+  const stored = withExplore({ density: 'rows', families: true }, { source: 'modelscope' })
+  assert.equal(stored.density, 'rows')
+  assert.equal(stored.families, true)
+  const cleared = withExplore(stored, { source: '' })
+  assert.equal(cleared.density, 'rows')
+  assert.equal(cleared.families, true)
+})
+
+test('withExplore patches merge over the stored basket', () => {
+  const first = withExplore({}, { source: 'modelscope', task: 'text-generation' })
+  const second = withExplore(first, { sort: 'updated' })
+  assert.deepEqual(exploreOf(second), {
+    source: 'modelscope',
+    task: 'text-generation',
+    sort: 'updated',
+  })
 })

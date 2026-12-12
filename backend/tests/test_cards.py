@@ -74,7 +74,7 @@ class FlakyHub:
         self.calls: list[tuple[str, str]] = []
         self.behavior: Any = None
 
-    def read_model_card(self, repo_id: str, revision: str = "main") -> str | None:
+    def read_model_card(self, repo_id: str, revision: str = "main", **kwargs) -> str | None:
         self.calls.append((repo_id, revision))
         if isinstance(self.behavior, Exception):
             raise self.behavior

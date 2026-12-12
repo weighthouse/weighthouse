@@ -92,6 +92,7 @@ export function WatchToggle({ watched, busy, onToggle }: {
 export function DownloadZone({
   repoId,
   model,
+  source,
   onQueued,
   revision,
   onRevisionChange,
@@ -100,6 +101,7 @@ export function DownloadZone({
   activeJob,
 }: {
   repoId: string
+  source?: string
   model: HubModelDetails
   onQueued: (repoId: string) => void
   revision: string
@@ -226,6 +228,7 @@ export function DownloadZone({
       await api.startDownload({
         repo_id: repoId,
         revision,
+        source,
         mode: touched && mode !== 'custom' ? 'custom' : mode,
         gguf_path: mode === 'gguf' ? ggufPath : '',
         exclude_unsafe: excludeUnsafe,

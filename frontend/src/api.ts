@@ -103,19 +103,25 @@ export const api = {
   watches: () => request<WatchList>('/api/watches'),
   checkWatchNow: () =>
     request<{ checked: number; unreachable: number }>('/api/watches/check', { method: 'POST' }),
-  watchModel: (repoId: string) =>
+  watchModel: (repoId: string, source?: string) =>
     request<WatchRecord>('/api/watches', {
       method: 'POST',
-      body: JSON.stringify({ repo_id: repoId }),
+      body: JSON.stringify(source ? { repo_id: repoId, source } : { repo_id: repoId }),
     }),
-  unwatchModel: (repoId: string) =>
-    request<{ status: string }>(`/api/watches/${repoPath(repoId)}`, {
-      method: 'DELETE',
-    }),
-  markWatchSeen: (repoId: string) =>
-    request<WatchRecord>(`/api/watches/${repoPath(repoId)}/seen`, {
-      method: 'POST',
-    }),
+  unwatchModel: (repoId: string, source?: string) =>
+    request<{ status: string }>(
+      `/api/watches/${repoPath(repoId)}${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+      {
+        method: 'DELETE',
+      },
+    ),
+  markWatchSeen: (repoId: string, source?: string) =>
+    request<WatchRecord>(
+      `/api/watches/${repoPath(repoId)}/seen${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+      {
+        method: 'POST',
+      },
+    ),
   changePassword: (payload: { current_password: string; new_password: string }) =>
     request<{ status: string }>('/api/account/password', {
       method: 'PATCH',
@@ -124,8 +130,10 @@ export const api = {
   health: () => request<Health>('/api/health'),
   searchModels: (params: URLSearchParams) =>
     request<{ items: HubModel[]; count: number }>(`/api/hub/models?${params.toString()}`),
-  modelDetails: (repoId: string) =>
-    request<HubModelDetails>(`/api/hub/models/${repoPath(repoId)}`),
+  modelDetails: (repoId: string, source?: string) =>
+    request<HubModelDetails>(
+      `/api/hub/models/${repoPath(repoId)}${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+    ),
   downloads: () => request<{ items: DownloadJob[]; active: number }>('/api/downloads'),
   startDownload: (payload: {
     repo_id: string
@@ -136,6 +144,7 @@ export const api = {
     include_patterns?: string[]
     exclude_patterns?: string[]
     watch?: boolean
+    source?: string
   }) =>
     request<DownloadJob>('/api/downloads', {
       method: 'POST',
@@ -190,35 +199,46 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ preferences }),
     }),
-  modelNotes: (repoId: string) =>
+  modelNotes: (repoId: string, source?: string) =>
     request<{ items: ModelNote[]; count: number }>(
-      `/api/local-models/${repoPath(repoId)}/notes`,
+      `/api/local-models/${repoPath(repoId)}/notes${source ? `?source=${encodeURIComponent(source)}` : ''}`,
     ),
-  localModelCard: (repoId: string) =>
-    request<LocalCardSnapshot>(`/api/local-models/${repoPath(repoId)}/card`),
-  createModelNote: (repoId: string, body: string) =>
-    request<ModelNote>(`/api/local-models/${repoPath(repoId)}/notes`, {
-      method: 'POST',
-      body: JSON.stringify({ body }),
-    }),
-  editModelNote: (repoId: string, noteId: string, body: string) =>
-    request<ModelNote>(`/api/local-models/${repoPath(repoId)}/notes/${encodeURIComponent(noteId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ body }),
-    }),
-  pinModelNote: (repoId: string, noteId: string, pinned: boolean) =>
-    request<ModelNote>(`/api/local-models/${repoPath(repoId)}/notes/${encodeURIComponent(noteId)}/pin`, {
-      method: 'POST',
-      body: JSON.stringify({ pinned }),
-    }),
-  shareModelNotes: (repoId: string, noteId: string, shared: boolean) =>
+  localModelCard: (repoId: string, source?: string) =>
+    request<LocalCardSnapshot>(
+      `/api/local-models/${repoPath(repoId)}/card${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+    ),
+  createModelNote: (repoId: string, body: string, source?: string) =>
+    request<ModelNote>(
+      `/api/local-models/${repoPath(repoId)}/notes${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ body }),
+      },
+    ),
+  editModelNote: (repoId: string, noteId: string, body: string, source?: string) =>
+    request<ModelNote>(
+      `/api/local-models/${repoPath(repoId)}/notes/${encodeURIComponent(noteId)}${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ body }),
+      },
+    ),
+  pinModelNote: (repoId: string, noteId: string, pinned: boolean, source?: string) =>
+    request<ModelNote>(
+      `/api/local-models/${repoPath(repoId)}/notes/${encodeURIComponent(noteId)}/pin${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ pinned }),
+      },
+    ),
+  shareModelNotes: (repoId: string, noteId: string, shared: boolean, source?: string) =>
     request<{ items: ModelNote[] }>(
-      `/api/local-models/${repoPath(repoId)}/notes/${encodeURIComponent(noteId)}/share`,
+      `/api/local-models/${repoPath(repoId)}/notes/${encodeURIComponent(noteId)}/share${source ? `?source=${encodeURIComponent(source)}` : ''}`,
       { method: 'POST', body: JSON.stringify({ shared }) },
     ),
-  deleteModelNote: (repoId: string, noteId: string) =>
+  deleteModelNote: (repoId: string, noteId: string, source?: string) =>
     request<{ status: string }>(
-      `/api/local-models/${repoPath(repoId)}/notes/${encodeURIComponent(noteId)}`,
+      `/api/local-models/${repoPath(repoId)}/notes/${encodeURIComponent(noteId)}${source ? `?source=${encodeURIComponent(source)}` : ''}`,
       { method: 'DELETE' },
     ),
   scanLocalModels: () =>
@@ -226,45 +246,65 @@ export const api = {
       '/api/local-models/scan',
       { method: 'POST' },
     ),
-  localModelDetails: (repoId: string) =>
-    request<LocalModelDetails>(`/api/local-models/${repoPath(repoId)}`),
-  localModelUpdates: (repoId: string) =>
-    request<UpdateDiff>(`/api/local-models/${repoPath(repoId)}/updates`),
-  applyLocalModelUpdates: (repoId: string, paths: string[]) =>
-    request<DownloadJob>(`/api/local-models/${repoPath(repoId)}/updates/apply`, {
-      method: 'POST',
-      body: JSON.stringify({ paths }),
-    }),
-  localModelDeletionPlan: (repoId: string) =>
-    request<DeletionPlan>(`/api/local-models/${repoPath(repoId)}/deletion`),
-  deleteLocalModelFiles: (repoId: string, paths: string[]) =>
+  localModelDetails: (repoId: string, source?: string) =>
+    request<LocalModelDetails>(
+      `/api/local-models/${repoPath(repoId)}${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+    ),
+  localModelUpdates: (repoId: string, source?: string) =>
+    request<UpdateDiff>(
+      `/api/local-models/${repoPath(repoId)}/updates${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+    ),
+  applyLocalModelUpdates: (repoId: string, paths: string[], source?: string) =>
+    request<DownloadJob>(
+      `/api/local-models/${repoPath(repoId)}/updates/apply${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ paths }),
+      },
+    ),
+  localModelDeletionPlan: (repoId: string, source?: string) =>
+    request<DeletionPlan>(
+      `/api/local-models/${repoPath(repoId)}/deletion${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+    ),
+  deleteLocalModelFiles: (repoId: string, paths: string[], source?: string) =>
     request<{ deleted: string[]; freed_bytes: number }>(
-      `/api/local-models/${repoPath(repoId)}/deletion/files`,
+      `/api/local-models/${repoPath(repoId)}/deletion/files${source ? `?source=${encodeURIComponent(source)}` : ''}`,
       { method: 'POST', body: JSON.stringify({ paths }) },
     ),
-  deleteLocalModel: (repoId: string, confirmation: string) =>
-    request<{ status: string }>(`/api/local-models/${repoPath(repoId)}`, {
-      method: 'DELETE',
-      body: JSON.stringify({ confirmation }),
-    }),
-  restoreLocalModel: (repoId: string) =>
-    request<LocalModelDetails>(`/api/local-models/${repoPath(repoId)}/restore`, {
-      method: 'POST',
-    }),
-  evictLocalModelCache: (repoId: string) =>
+  deleteLocalModel: (repoId: string, confirmation: string, source?: string) =>
+    request<{ status: string }>(
+      `/api/local-models/${repoPath(repoId)}${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+      {
+        method: 'DELETE',
+        body: JSON.stringify({ confirmation }),
+      },
+    ),
+  restoreLocalModel: (repoId: string, source?: string) =>
+    request<LocalModelDetails>(
+      `/api/local-models/${repoPath(repoId)}/restore${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+      {
+        method: 'POST',
+      },
+    ),
+  evictLocalModelCache: (repoId: string, source?: string) =>
     request<{ status: string; model: LocalModel }>(
-      `/api/local-models/${repoPath(repoId)}/cache`,
+      `/api/local-models/${repoPath(repoId)}/cache${source ? `?source=${encodeURIComponent(source)}` : ''}`,
       { method: 'DELETE' },
     ),
   locations: () =>
     request<{ items: StorageLocationInfo[]; primary: string; count: number }>('/api/locations'),
-  moveLocalModel: (repoId: string, destination: string) =>
-    request<MoveResult>(`/api/local-models/${repoPath(repoId)}/moves`, {
-      method: 'POST',
-      body: JSON.stringify({ destination }),
-    }),
-  verifyLocalModel: (repoId: string) =>
-    request<VerifyReport>(`/api/local-models/${repoPath(repoId)}/verify`),
+  moveLocalModel: (repoId: string, destination: string, source?: string) =>
+    request<MoveResult>(
+      `/api/local-models/${repoPath(repoId)}/moves${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ destination }),
+      },
+    ),
+  verifyLocalModel: (repoId: string, source?: string) =>
+    request<VerifyReport>(
+      `/api/local-models/${repoPath(repoId)}/verify${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+    ),
   runtimeTargets: () => request<{ items: RuntimeTarget[] }>('/api/runtimes'),
   runtimeJobs: (limit = 100) =>
     request<{ items: RuntimeJob[]; active: number }>(
@@ -278,6 +318,7 @@ export const api = {
       repo_id: string
       runtime_model_name?: string
       source_file?: string
+      source?: string
     },
   ) =>
     request<RuntimeJob>(`/api/runtimes/${encodeURIComponent(targetId)}/load`, {
@@ -304,6 +345,7 @@ export const api = {
   },
   saveModel: (payload: {
     repo_id: string
+    source?: string
     note?: string
     collection_ids?: string[]
     metadata?: Record<string, unknown>
@@ -312,10 +354,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  unsaveModel: (repoId: string) =>
-    request<{ status: string }>(`/api/saved-models/${repoPath(repoId)}`, {
-      method: 'DELETE',
-    }),
+  unsaveModel: (repoId: string, source?: string) =>
+    request<{ status: string }>(
+      `/api/saved-models/${repoPath(repoId)}${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+      {
+        method: 'DELETE',
+      },
+    ),
   uploadRepositories: () =>
     request<{ items: OwnedRepository[] }>('/api/uploads/repositories'),
   createUploadRepository: (payload: {

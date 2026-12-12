@@ -41,6 +41,7 @@ from .deletion import (
     delete_whole_copy,
 )
 from .hub_service import HubService
+from .sources import SourceConfigError, build_sources
 from .indexer import LocalModelIndexer
 from .locations import StorageLocation, find_location, parse_locations
 from .mcp_server import McpServices, handle_mcp_message, parse_error_response
@@ -60,17 +61,19 @@ from .uploads import UploadManager
 from .watch import WatchError, WatchPoller, build_watch_payload, ensure_watch
 
 database = Database(settings.database_target)
-hub = HubService(settings)
+sources = build_sources(settings)
+hub = HubService(settings, sources)
 indexer = LocalModelIndexer(settings, database)
 model_storage = create_model_storage(settings)
 logger = logging.getLogger(__name__)
-downloads = DownloadManager(settings, database, hub, indexer, model_storage)
+downloads = DownloadManager(settings, database, hub, indexer, model_storage, sources=sources)
 auth = AuthService(settings, database)
 uploads = UploadManager(settings, database, indexer, model_storage)
 runtimes = RuntimeManager(settings, database)
 
-def fetch_watch_sha(repo_id: str) -> str | None:
-    return hub.model_summary(repo_id).get("sha")
+def fetch_watch_sha(repo_id: str, source: str | None = None) -> str | None:
+    profile = sources.resolve(source)
+    return hub.model_summary(repo_id, source=profile.id).get("sha")
 
 watch_poller = WatchPoller(settings, database, fetch_watch_sha)
 
@@ -97,7 +100,22 @@ def model_root(model: dict[str, Any]) -> Path:
         raise ValueError("A storage record pointed outside its declared location.")
     return target
 
+_LAYOUT_MIGRATION_PENDING = False
+
+def _detect_layout_migration_pending() -> bool:
+    try:
+        for row in database.list_local_models():
+            if row.get("storage_backend") != "filesystem":
+                continue
+            source = row.get("source") or "huggingface"
+            if not str(row.get("relative_path") or "").startswith(f"{source}/"):
+                return True
+    except Exception:
+        return False
+    return False
+
 def refresh_model_index() -> dict[str, Any]:
+    global _LAYOUT_MIGRATION_PENDING
     result = indexer.scan()
     remote_models: list[dict[str, Any]] = []
     remote_error = None
@@ -116,6 +134,7 @@ def refresh_model_index() -> dict[str, Any]:
         except Exception as error:
             remote_error = (str(error).strip() or error.__class__.__name__)[:500]
     models = database.list_local_models()
+    _LAYOUT_MIGRATION_PENDING = _detect_layout_migration_pending()
     return {
         "count": len(models),
         "models": models,
@@ -243,6 +262,7 @@ class DownloadRequest(BaseModel):
     include_patterns: list[str] = Field(default_factory=list, max_length=50)
     exclude_patterns: list[str] = Field(default_factory=list, max_length=50)
     watch: bool = True  # downloading subscribes; opting out keeps an existing watch
+    source: str | None = Field(default=None, max_length=32)
 
     @field_validator("repo_id")
     @classmethod
@@ -267,6 +287,7 @@ class CollectionRequest(BaseModel):
 
 class SavedModelRequest(BaseModel):
     repo_id: str
+    source: str | None = None
     note: str = Field(default="", max_length=1000)
     collection_ids: list[str] = Field(default_factory=list, max_length=50)
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -292,6 +313,7 @@ class RuntimeLoadRequest(BaseModel):
     repo_id: str
     runtime_model_name: str | None = Field(default=None, max_length=128)
     source_file: str | None = Field(default=None, max_length=500)
+    source: str | None = Field(default=None, max_length=32)
 
     @field_validator("repo_id")
     @classmethod
@@ -491,6 +513,9 @@ def health(request: Request) -> dict:
         "object_storage": object_storage,
         "hf_token_configured": bool(settings.hf_token),
         "hf_endpoint": settings.hf_endpoint,
+        "sources": sources.health_payload(),
+        "primary_source": sources.primary_id,
+        "layout_migration_pending": _LAYOUT_MIGRATION_PENDING,
         "accounts_enabled": settings.accounts_enabled,
         "upload_chunk_bytes": settings.upload_chunk_mb * 1024**2,
         "max_upload_size_bytes": settings.max_upload_size_gb * 1024**3,
@@ -599,7 +624,12 @@ async def search_hub_models(
     app_filter: Annotated[str, Query(alias="app", max_length=100)] = "",
     parameters: Annotated[str, Query(max_length=100)] = "",
     limit: Annotated[int, Query(ge=1, le=50)] = 30,
+    source: Annotated[str, Query(max_length=32)] = "",
 ) -> dict:
+    try:
+        profile = sources.resolve(source or None)
+    except SourceConfigError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
     try:
         items = await run_in_threadpool(
             hub.search_models,
@@ -610,18 +640,26 @@ async def search_hub_models(
             app_filter,
             parameters,
             limit,
+            source=profile.id,
         )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
     except Exception as error:
         logger.exception("Hub search failed")
         raise HTTPException(
-            status_code=502, detail="Hugging Face Hub request failed."
+            status_code=502, detail=f"{profile.display_name} Hub request failed."
         ) from error
-    local_ids = {model["repo_id"] for model in database.list_local_models()}
-    saved_ids = database.saved_repo_ids(user["id"])
+    local_ids = {
+        model["repo_id"]
+        for model in database.list_local_models()
+        if model.get("source") == profile.id
+    }
+    saved_ids = database.saved_repo_ids(user["id"], source=profile.id)
     for item in items:
         item["local"] = item["id"] in local_ids
         item["saved"] = item["id"] in saved_ids
-    return {"items": items, "count": len(items)}
+        item["source"] = profile.id
+    return {"items": items, "count": len(items), "source": profile.id}
 
 @app.get("/api/hub/gguf-range")
 async def hub_gguf_range(
@@ -630,7 +668,12 @@ async def hub_gguf_range(
     repo_id: Annotated[str, Query(max_length=200)],
     filename: Annotated[str, Query(max_length=500)],
     revision: Annotated[str, Query(max_length=200)] = "main",
+    source: Annotated[str, Query(max_length=32)] = "",
 ) -> Response:
+    try:
+        profile = sources.resolve(source or None)
+    except SourceConfigError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
     try:
         result = await run_in_threadpool(
             hub.read_gguf_range,
@@ -638,6 +681,7 @@ async def hub_gguf_range(
             filename,
             revision,
             request.headers.get("Range"),
+            source=profile.id,
         )
         return Response(
             content=result["content"],
@@ -658,15 +702,36 @@ async def hub_gguf_range(
         ) from error
 
 @app.get("/api/hub/models/{repo_id:path}")
-async def hub_model(repo_id: str, user: AgentSearch, revision: str = "main") -> dict:
+async def hub_model(
+    repo_id: str,
+    user: AgentSearch,
+    revision: str = "main",
+    source: Annotated[str, Query(max_length=32)] = "",
+) -> dict:
     try:
         validated = validate_repo_id(repo_id)
-        details = await run_in_threadpool(hub.model_details, validated, revision)
-        details["model_card"] = await run_in_threadpool(
-            hub.read_model_card, validated, revision
+        profile = sources.resolve(source or None)
+    except (ValueError, SourceConfigError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    try:
+        details = await run_in_threadpool(
+            hub.model_details, validated, revision, source=profile.id
         )
-        details["local"] = database.get_local_model(validated) is not None
-        details["saved"] = validated in database.saved_repo_ids(user["id"])
+        details["model_card"] = await run_in_threadpool(
+            hub.read_model_card, validated, revision, source=profile.id
+        )
+        details["local"] = bool(
+            database.find_local_models(validated, source=profile.id)
+        )
+        details["saved"] = validated in database.saved_repo_ids(
+            user["id"], source=profile.id
+        )
+        details["siblings"] = [
+            {"source": copy["source"], "size_bytes": copy["size_bytes"], "sha": copy.get("sha")}
+            for copy in database.find_local_models(validated)
+            if copy["source"] != profile.id
+        ]
+        details["source"] = profile.id
         return details
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -706,6 +771,12 @@ def start_download(payload: DownloadRequest, user: AgentQueue) -> dict:
             status_code=409,
             detail="An account-owned repository already uses this storage path.",
         )
+    sibling_notice = None
+    requested_source = payload.source or "huggingface"
+    for copy in database.find_local_models(payload.repo_id):
+        if copy.get("source") != requested_source:
+            sibling_notice = f"Already stored from {copy['source']}."
+            break
     try:
         job = downloads.queue(
             payload.repo_id,
@@ -716,6 +787,7 @@ def start_download(payload: DownloadRequest, user: AgentQueue) -> dict:
             exclude_unsafe=payload.exclude_unsafe,
             custom_include=payload.include_patterns,
             custom_exclude=payload.exclude_patterns,
+            source=payload.source,
         )
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
@@ -723,22 +795,34 @@ def start_download(payload: DownloadRequest, user: AgentQueue) -> dict:
         # D13 default: a download subscribes its owner to upstream
         # change. Opt-out leaves any existing watch untouched.
         try:
-            watch_ensure_for_user(payload.repo_id, user["id"])
+            watch_ensure_for_user(payload.repo_id, user["id"], source=payload.source)
         except WatchError as error:
-            return {**job, "watch_error": str(error)}
+            result = {**job, "watch_error": str(error)}
+            if sibling_notice:
+                result["sibling_notice"] = sibling_notice
+            return result
+    if sibling_notice:
+        return {**job, "sibling_notice": sibling_notice}
     return job
 
-def watch_ensure_for_user(repo_id: str, user_id: str) -> dict[str, Any]:
+def watch_ensure_for_user(repo_id: str, user_id: str, source: str | None = None) -> dict[str, Any]:
     """The one subscription path shared by HTTP, MCP, and the app."""
+    try:
+        profile = sources.resolve(source)
+    except Exception as error:
+        raise WatchError(str(error)) from error
+    if profile.provider not in {"huggingface", "modelscope"}:
+        raise WatchError(f"Watching from source '{profile.id}' is not available.")
+    resolved_source = profile.id
     try:
         validated = validate_repo_id(repo_id)
     except ValueError as error:
         raise WatchError(str(error)) from error
-    copy = database.get_local_model(validated)
+    copy = database.get_local_model(validated, source=resolved_source)
     snapshot = None
     if not copy:
         try:
-            snapshot = hub.model_summary(validated)
+            snapshot = hub.model_summary(validated, source=resolved_source)
         except Exception as error:
             raise WatchError(f"Upstream lookup failed: {error}") from error
     return ensure_watch(
@@ -748,6 +832,7 @@ def watch_ensure_for_user(repo_id: str, user_id: str) -> dict[str, Any]:
         user_id,
         copy_sha=(copy or {}).get("sha"),
         clock=utc_iso,
+        source=resolved_source,
     )
 
 class ClearDownloadsRequest(BaseModel):
@@ -861,6 +946,7 @@ def local_models(
     library: Annotated[str, Query(max_length=100)] = "",
     location: Annotated[str, Query(max_length=100)] = "",
     storage: Annotated[str, Query(max_length=20)] = "",
+    source: Annotated[str, Query(max_length=32)] = "",
 ) -> dict:
     try:
         items = database.query_visible_local_models(
@@ -874,6 +960,7 @@ def local_models(
             library=library,
             location=location,
             storage=storage,
+            source=source,
         )
         facets = database.visible_local_model_facets(user["id"], query)
     except ValueError as error:
@@ -882,30 +969,40 @@ def local_models(
     note_hits: dict[str, list[dict[str, Any]]] = {}
     if query:
         for hit in database.note_search_hits(user["id"], query, is_admin):
-            note_hits.setdefault(hit["repo_id"], []).append(hit)
+            key = f"{hit.get('source') or 'huggingface'}:{hit['repo_id']}"
+            note_hits.setdefault(key, []).append(hit)
         if note_hits:
-            matched = {item["repo_id"] for item in items}
-            for repo_id in note_hits:
-                if repo_id in matched:
+            matched = {f"{item.get('source') or 'huggingface'}:{item['repo_id']}" for item in items}
+            for key in note_hits:
+                if key in matched:
                     continue
-                model = database.get_visible_local_model(user["id"], repo_id)
+                _, repo_id = key.split(":", 1)
+                source = key.split(":", 1)[0]
+                model = database.get_visible_local_model(user["id"], repo_id, source=source)
                 if model:
                     items.append(model)
-    if sort == "state" and note_hits:
-        watches = {row["repo_id"]: row for row in database.list_watched_models(user["id"])}
+    if sort == "state":
+        watches = {
+            f"{row.get('source') or 'huggingface'}:{row['repo_id']}": row
+            for row in database.list_watched_models(user["id"])
+        }
+
+        def state_rank(item: dict[str, Any]) -> int:
+            key = f"{item.get('source') or 'huggingface'}:{item['repo_id']}"
+            watch = watches.get(key)
+            if watch and build_watch_payload(watch, item)["update_available"]:
+                return 0
+            return 1
+
         items.sort(key=lambda item: item["repo_id"])
-        items.sort(
-            key=lambda item: 0 if item["repo_id"] in watches and build_watch_payload(
-                watches[item["repo_id"]], item
-            )["update_available"] else 1,
-            reverse=order.lower() == "desc",
-        )
+        items.sort(key=state_rank, reverse=order.lower() == "desc")
     previews = database.note_previews(user["id"], is_admin)
     for item in items:
-        if item["repo_id"] in note_hits:
-            item["note_hits"] = note_hits[item["repo_id"]]
-        if item["repo_id"] in previews:
-            item["note_preview"] = previews[item["repo_id"]]
+        key = f"{item.get('source') or 'huggingface'}:{item['repo_id']}"
+        if key in note_hits:
+            item["note_hits"] = note_hits[key]
+        if key in previews:
+            item["note_preview"] = previews[key]
     return {
         "items": items,
         "count": len(items),
@@ -1058,6 +1155,7 @@ def mcp_stream(_: McpCaller) -> Response:
 
 class WatchRequest(BaseModel):
     repo_id: str
+    source: str | None = None
 
     @field_validator("repo_id")
     @classmethod
@@ -1069,12 +1167,15 @@ def list_watches(user: CurrentUser) -> dict:
     """The watcher's subscriptions, shaped from stored facts only."""
     items = []
     for row in database.list_watched_models(user["id"]):
-        copy = database.get_local_model(row["repo_id"])
+        copy = database.get_local_model(
+            row["repo_id"], source=row.get("source") or "huggingface"
+        )
         items.append(build_watch_payload(row, copy))
     previews = database.note_previews(user["id"], user["role"] == "admin")
     for item in items:
-        if item["repo_id"] in previews:
-            item["note_preview"] = previews[item["repo_id"]]
+        key = f"{row_source(item)}:{item['repo_id']}" if False else f"{item.get('source') or 'huggingface'}:{item['repo_id']}"
+        if key in previews:
+            item["note_preview"] = previews[key]
     return {
         "items": items,
         "count": len(items),
@@ -1101,89 +1202,178 @@ def check_watches_now(user: WriteUser) -> dict:
 @app.post("/api/watches", status_code=201)
 def watch_model(payload: WatchRequest, user: WriteUser) -> dict:
     try:
-        row = watch_ensure_for_user(payload.repo_id, user["id"])
+        row = watch_ensure_for_user(payload.repo_id, user["id"], source=payload.source)
     except WatchError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-    copy = database.get_local_model(payload.repo_id)
+    copy = database.get_local_model(
+        payload.repo_id, source=row.get("source") or "huggingface"
+    )
     return build_watch_payload(row, copy)
 
 @app.delete("/api/watches/{repo_id:path}")
-def unwatch_model(repo_id: str, user: WriteUser) -> dict:
+def unwatch_model(
+    repo_id: str,
+    user: WriteUser,
+    source: Annotated[str, Query(max_length=32)] = "",
+) -> dict:
     try:
         validated = validate_repo_id(repo_id)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
-    if not database.delete_watched_model(user["id"], validated):
+    rows = database.find_watched_models(user["id"], validated)
+    if source:
+        rows = [row for row in rows if row["source"] == source]
+    if not rows:
+        raise HTTPException(status_code=404, detail="This model is not being watched.")
+    if len(rows) > 1:
+        names = ", ".join(sorted(row["source"] for row in rows))
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This repository is watched from more than one source ({names}); "
+                "specify which watch you mean with a source."
+            ),
+        )
+    if not database.delete_watched_model(user["id"], validated, source=rows[0]["source"]):
         raise HTTPException(status_code=404, detail="This model is not being watched.")
     return {"status": "unwatched"}
 
 @app.post("/api/watches/{repo_id:path}/seen")
-def mark_watch_seen(repo_id: str, user: WriteUser) -> dict:
+def mark_watch_seen(
+    repo_id: str,
+    user: WriteUser,
+    source: Annotated[str, Query(max_length=32)] = "",
+) -> dict:
     try:
         validated = validate_repo_id(repo_id)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
-    row = database.get_watched_model(user["id"], validated)
-    if not row:
+    rows = database.find_watched_models(user["id"], validated)
+    if source:
+        rows = [row for row in rows if row["source"] == source]
+    if not rows:
         raise HTTPException(status_code=404, detail="This model is not being watched.")
+    if len(rows) > 1:
+        names = ", ".join(sorted(row["source"] for row in rows))
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This repository is watched from more than one source ({names}); "
+                "specify which watch you mean with a source."
+            ),
+        )
+    row = rows[0]
     upstream = str(row.get("upstream_sha") or "").strip()
     if not upstream:
         raise HTTPException(
             status_code=409,
             detail="Nothing to acknowledge: no upstream change has been recorded.",
         )
-    row = database.mark_watch_seen(user["id"], validated, upstream, utc_iso())
-    copy = database.get_local_model(validated)
+    row = database.mark_watch_seen(
+        user["id"], validated, upstream, utc_iso(), source=row["source"]
+    )
+    copy = database.get_local_model(validated, source=row["source"])
     return build_watch_payload(row, copy)
 
 @app.post("/api/local-models/scan")
 async def scan_local_models(_: AgentMutable) -> dict:
     return await run_in_threadpool(refresh_model_index)
 
-def visible_model(repo_id: str, user_id: str) -> dict[str, Any]:
+def resolve_local_model(
+    repo_id: str, source: str | None = None
+) -> dict[str, Any]:
     try:
         validated = validate_repo_id(repo_id)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
-    model = database.get_visible_local_model(user_id, validated)
-    if not model:
+    if source is not None:
+        model = database.get_local_model(validated, source=source)
+        if not model:
+            raise HTTPException(status_code=404, detail="Local model not found")
+        return model
+    rows = database.find_local_models(validated)
+    if not rows:
         raise HTTPException(status_code=404, detail="Local model not found")
-    return model
+    if len(rows) > 1:
+        names = ", ".join(sorted(row["source"] for row in rows))
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This repository is stored from more than one source ({names}); "
+                "specify which copy you mean with a source."
+            ),
+        )
+    return rows[0]
+
+def visible_model(
+    repo_id: str, user_id: str, source: str | None = None
+) -> dict[str, Any]:
+    try:
+        validated = validate_repo_id(repo_id)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    if source is not None:
+        model = database.get_visible_local_model(user_id, validated, source=source)
+        if not model:
+            raise HTTPException(status_code=404, detail="Local model not found")
+        return model
+    rows = database.find_visible_local_models(user_id, validated)
+    if not rows:
+        raise HTTPException(status_code=404, detail="Local model not found")
+    if len(rows) > 1:
+        names = ", ".join(sorted(row["source"] for row in rows))
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This repository is stored from more than one source ({names}); "
+                "specify which copy you mean with a source."
+            ),
+        )
+    return rows[0]
 
 @app.post("/api/local-models/{repo_id:path}/restore")
-async def restore_local_model(repo_id: str, user: AgentQueue) -> dict:
-    model = visible_model(repo_id, user["id"])
+async def restore_local_model(repo_id: str, user: AgentQueue, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
+    model = visible_model(repo_id, user["id"], source=source or None)
     if model["storage_backend"] != "s3":
         raise HTTPException(status_code=409, detail="This model is not backed by S3.")
-    if database.find_active_download(model["repo_id"]):
+    if database.find_active_download(model["repo_id"], source=model["source"]):
         raise HTTPException(
             status_code=409,
             detail="Wait for the active download to finish before restoring this cache.",
         )
     try:
-        root = await run_in_threadpool(model_storage.restore_repository, model["repo_id"])
+        root = await run_in_threadpool(
+            model_storage.restore_repository, model["repo_id"], source=model["source"]
+        )
         await run_in_threadpool(indexer.index_path, root)
     except FileNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-    result = indexer.files_for_model(model["repo_id"])
+    result = indexer.files_for_model(model["repo_id"], source=model["source"])
     if not result:
         raise HTTPException(status_code=404, detail="Local model not found")
+    result["siblings"] = [
+        {"source": copy["source"], "size_bytes": copy["size_bytes"], "sha": copy.get("sha")}
+        for copy in database.find_local_models(model["repo_id"])
+        if copy["source"] != model["source"]
+    ]
     return result
 
 @app.delete("/api/local-models/{repo_id:path}/cache")
-async def evict_local_model_cache(repo_id: str, user: AgentMutable) -> dict:
-    model = visible_model(repo_id, user["id"])
+async def evict_local_model_cache(repo_id: str, user: AgentMutable, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
+    model = visible_model(repo_id, user["id"], source=source or None)
     if model["storage_backend"] != "s3":
         raise HTTPException(status_code=409, detail="Only S3-backed models have a removable cache.")
-    if database.find_active_download(model["repo_id"]):
+    if database.find_active_download(model["repo_id"], source=model["source"]):
         raise HTTPException(
             status_code=409,
             detail="Wait for the active download to finish before removing this cache.",
         )
     try:
-        await run_in_threadpool(model_storage.evict_repository_cache, model["repo_id"])
+        await run_in_threadpool(
+            model_storage.evict_repository_cache, model["repo_id"], source=model["source"]
+        )
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     updated = database.set_local_model_cached(model["repo_id"], False)
@@ -1216,16 +1406,15 @@ def own_note(note_id: str, repo_id: str, user: dict[str, Any]) -> dict[str, Any]
     return note
 
 @app.get("/api/local-models/{repo_id:path}/notes")
-def list_model_notes_route(repo_id: str, user: AgentReadable) -> dict:
-    model = visible_model(repo_id, user["id"])
+def list_model_notes_route(repo_id: str, user: AgentReadable, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
+    model = visible_model(repo_id, user["id"], source=source or None)
     items = database.list_model_notes(model["repo_id"], user["id"], user["role"] == "admin")
     return {"items": items, "count": len(items)}
 
 @app.post("/api/local-models/{repo_id:path}/notes", status_code=201)
 def create_model_note_route(
-    repo_id: str, payload: NoteCreateRequest, user: AgentMutable
-) -> dict:
-    model = visible_model(repo_id, user["id"])
+    repo_id: str, payload: NoteCreateRequest, user: AgentMutable, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
+    model = visible_model(repo_id, user["id"], source=source or None)
     timestamp = utc_iso()
     note = database.create_model_note(
         {
@@ -1245,9 +1434,8 @@ def create_model_note_route(
 
 @app.patch("/api/local-models/{repo_id:path}/notes/{note_id}")
 def edit_model_note_route(
-    repo_id: str, note_id: str, payload: NoteEditRequest, user: AgentMutable
-) -> dict:
-    model = visible_model(repo_id, user["id"])
+    repo_id: str, note_id: str, payload: NoteEditRequest, user: AgentMutable, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
+    model = visible_model(repo_id, user["id"], source=source or None)
     own_note(note_id, model["repo_id"], user)
     return database.update_model_note(
         note_id, body=payload.body.strip(), updated_at=utc_iso()
@@ -1255,9 +1443,8 @@ def edit_model_note_route(
 
 @app.post("/api/local-models/{repo_id:path}/notes/{note_id}/pin")
 def pin_model_note_route(
-    repo_id: str, note_id: str, payload: NotePinRequest, user: AgentMutable
-) -> dict:
-    model = visible_model(repo_id, user["id"])
+    repo_id: str, note_id: str, payload: NotePinRequest, user: AgentMutable, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
+    model = visible_model(repo_id, user["id"], source=source or None)
     own_note(note_id, model["repo_id"], user)
     updated = database.set_model_note_pinned(note_id, payload.pinned, utc_iso())
     if not updated:
@@ -1266,9 +1453,8 @@ def pin_model_note_route(
 
 @app.post("/api/local-models/{repo_id:path}/notes/{note_id}/share")
 def share_model_note_route(
-    repo_id: str, note_id: str, payload: NoteShareRequest, user: AgentMutable
-) -> dict:
-    model = visible_model(repo_id, user["id"])
+    repo_id: str, note_id: str, payload: NoteShareRequest, user: AgentMutable, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
+    model = visible_model(repo_id, user["id"], source=source or None)
     own_note(note_id, model["repo_id"], user)
     updated = database.set_model_note_shared(note_id, payload.shared, utc_iso())
     if not updated:
@@ -1279,8 +1465,8 @@ def share_model_note_route(
     return {"items": thread, "count": len(thread)}
 
 @app.delete("/api/local-models/{repo_id:path}/notes/{note_id}")
-def delete_model_note_route(repo_id: str, note_id: str, user: AgentMutable) -> dict:
-    model = visible_model(repo_id, user["id"])
+def delete_model_note_route(repo_id: str, note_id: str, user: AgentMutable, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
+    model = visible_model(repo_id, user["id"], source=source or None)
     own_note(note_id, model["repo_id"], user)
     database.delete_model_note(note_id)
     return {"status": "deleted"}
@@ -1301,22 +1487,21 @@ def tracked_model_root(model: dict[str, Any]) -> Path:
     return model_root(model)
 
 def require_no_active_download(model: dict[str, Any], action: str) -> None:
-    if database.find_active_download(model["repo_id"]):
+    if database.find_active_download(model["repo_id"], source=model["source"]):
         raise HTTPException(
             status_code=409,
             detail=f"Wait for the active download to finish before {action}.",
         )
 
 @app.get("/api/local-models/{repo_id:path}/deletion")
-def local_model_deletion_plan(repo_id: str, user: AgentReadable) -> dict:
-    model = visible_model(repo_id, user["id"])
+def local_model_deletion_plan(repo_id: str, user: AgentReadable, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
+    model = visible_model(repo_id, user["id"], source=source or None)
     return build_deletion_proposal(model["repo_id"], tracked_model_root(model))
 
 @app.post("/api/local-models/{repo_id:path}/deletion/files")
 def apply_local_model_file_deletion(
-    repo_id: str, request: FileDeletionRequest, user: AgentMutable
-) -> dict:
-    model = visible_model(repo_id, user["id"])
+    repo_id: str, request: FileDeletionRequest, user: AgentMutable, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
+    model = visible_model(repo_id, user["id"], source=source or None)
     require_no_active_download(model, "deleting files")
     try:
         summary = delete_selected_files(
@@ -1333,9 +1518,8 @@ def apply_local_model_file_deletion(
 
 @app.delete("/api/local-models/{repo_id:path}")
 async def delete_local_model_copy(
-    repo_id: str, request: CopyDeletionRequest, user: AgentMutable
-) -> dict:
-    model = visible_model(repo_id, user["id"])
+    repo_id: str, request: CopyDeletionRequest, user: AgentMutable, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
+    model = visible_model(repo_id, user["id"], source=source or None)
     require_no_active_download(model, "deleting this model")
     try:
         await run_in_threadpool(
@@ -1358,8 +1542,8 @@ def require_location(name: str) -> StorageLocation:
     return location
 
 @app.post("/api/local-models/{repo_id:path}/moves", status_code=202)
-async def move_local_model(repo_id: str, request: MoveRequest, user: AgentMutable) -> dict:
-    model = visible_model(repo_id, user["id"])
+async def move_local_model(repo_id: str, request: MoveRequest, user: AgentMutable, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
+    model = visible_model(repo_id, user["id"], source=source or None)
     if model["storage_backend"] != "filesystem":
         raise HTTPException(
             status_code=409,
@@ -1411,9 +1595,18 @@ def _build_move_plan_checked(
 
 def tracked_update_diff(model: dict[str, Any], root: Path) -> dict[str, Any]:
     """Compute the update diff artifact for a library copy (or raise)."""
-    manifest = read_manifest(root)
+    model_source = model.get("source") or "huggingface"
     try:
-        details = hub.model_details(model["repo_id"], "main")
+        sources.resolve(model_source)
+    except SourceConfigError:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Update diffs from source '{model_source}' are not available: the source is disabled.",
+        ) from None
+    manifest = read_manifest(root)
+    revision = sources.resolve(model_source).capabilities.default_revision
+    try:
+        details = hub.model_details(model["repo_id"], revision, source=model_source)
     except Exception as error:
         raise HTTPException(
             status_code=502, detail=f"Upstream lookup failed: {error}"
@@ -1424,8 +1617,8 @@ def tracked_update_diff(model: dict[str, Any], root: Path) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 @app.get("/api/local-models/{repo_id:path}/verify")
-def verify_local_model(repo_id: str, user: AgentReadable) -> dict:
-    model = visible_model(repo_id, user["id"])
+def verify_local_model(repo_id: str, user: AgentReadable, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
+    model = visible_model(repo_id, user["id"], source=source or None)
     root = tracked_model_root(model)
     try:
         return verify_copy(root)
@@ -1433,9 +1626,9 @@ def verify_local_model(repo_id: str, user: AgentReadable) -> dict:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 @app.get("/api/local-models/{repo_id:path}/updates")
-async def local_model_updates(repo_id: str, user: AgentReadable) -> dict:
-    model = visible_model(repo_id, user["id"])
-    if database.find_active_download(model["repo_id"]):
+async def local_model_updates(repo_id: str, user: AgentReadable, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
+    model = visible_model(repo_id, user["id"], source=source or None)
+    if database.find_active_download(model["repo_id"], source=model["source"]):
         raise HTTPException(
             status_code=409,
             detail="Wait for the active download to finish before checking for updates.",
@@ -1444,10 +1637,9 @@ async def local_model_updates(repo_id: str, user: AgentReadable) -> dict:
 
 @app.post("/api/local-models/{repo_id:path}/updates/apply", status_code=202)
 async def apply_local_model_updates(
-    repo_id: str, request: UpdateApplyRequest, user: AgentQueue
-) -> dict:
-    model = visible_model(repo_id, user["id"])
-    if database.find_active_download(model["repo_id"]):
+    repo_id: str, request: UpdateApplyRequest, user: AgentQueue, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
+    model = visible_model(repo_id, user["id"], source=source or None)
+    if database.find_active_download(model["repo_id"], source=model["source"]):
         raise HTTPException(
             status_code=409,
             detail="Wait for the active download to finish before updating this model.",
@@ -1470,22 +1662,25 @@ async def apply_local_model_updates(
             user_id=user["id"],
             custom_include=exact_patterns(paths),
             update_merge=True,
+            source=model["source"],
         )
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 @app.get("/api/local-models/{repo_id:path}/card")
-async def local_model_card(repo_id: str, user: AgentReadable) -> dict:
+async def local_model_card(repo_id: str, user: AgentReadable, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
     """The card is pinned to this copy's on-disk sha: nothing refetches
     while the copy hasn't moved, and an unreachable upstream yields no
     card — absent beats stale.
     """
-    model = visible_model(repo_id, user["id"])
+    model = visible_model(repo_id, user["id"], source=source or None)
     validated = model["repo_id"]
-    copy = database.get_local_model(validated)
+    copy = database.get_local_model(validated, source=model["source"])
     sha = (copy or {}).get("sha") or None
     if sha:
-        snapshot = database.get_card_snapshot(validated, sha)
+        snapshot = database.get_card_snapshot(
+            validated, sha, source=model["source"]
+        )
         if snapshot:
             return {
                 "sha": sha,
@@ -1501,6 +1696,7 @@ async def local_model_card(repo_id: str, user: AgentReadable) -> dict:
             fetched_at = utc_iso()
             database.store_card_snapshot(
                 {
+                    "source": model["source"],
                     "repo_id": validated,
                     "sha": sha,
                     "card_text": card,
@@ -1511,19 +1707,26 @@ async def local_model_card(repo_id: str, user: AgentReadable) -> dict:
     return {"sha": None, "card": None, "fetched_at": None}
 
 @app.get("/api/local-models/{repo_id:path}")
-def local_model(repo_id: str, user: AgentReadable) -> dict:
-    model = visible_model(repo_id, user["id"])
+def local_model(repo_id: str, user: AgentReadable, source: Annotated[str, Query(max_length=32)] = "",) -> dict:
+    model = visible_model(repo_id, user["id"], source=source or None)
     root = model_root(model)
     if model["storage_backend"] == "s3" and (not model["cached"] or not root.is_dir()):
         database.set_local_model_cached(model["repo_id"], False)
         remote = model_storage.list_repository_files(model["repo_id"])
         if not remote:
             raise HTTPException(status_code=404, detail="S3 model files were not found.")
-        remote["model"] = database.get_local_model(model["repo_id"])
+        remote["model"] = database.get_local_model(
+            model["repo_id"], source=model["source"]
+        )
         return remote
-    result = indexer.files_for_model(model["repo_id"])
+    result = indexer.files_for_model(model["repo_id"], source=model["source"])
     if not result:
         raise HTTPException(status_code=404, detail="Local model not found")
+    result["siblings"] = [
+        {"source": copy["source"], "size_bytes": copy["size_bytes"], "sha": copy.get("sha")}
+        for copy in database.find_local_models(model["repo_id"])
+        if copy["source"] != model["source"]
+    ]
     return result
 
 def require_runtime_admin(user: dict[str, Any]) -> None:
@@ -1593,9 +1796,9 @@ def load_runtime_model(
     target_id: str, payload: RuntimeLoadRequest, principal: RuntimeWriter
 ) -> dict:
     model = (
-        database.get_local_model(payload.repo_id)
+        resolve_local_model(payload.repo_id, source=payload.source)
         if principal.get("runtime_api")
-        else visible_model(payload.repo_id, principal["id"])
+        else visible_model(payload.repo_id, principal["id"], source=payload.source)
     )
     if not model:
         raise HTTPException(status_code=404, detail="Local model not found")
@@ -1686,13 +1889,15 @@ def list_saved_models(
 @app.post("/api/saved-models")
 def save_model(payload: SavedModelRequest, user: WriteUser) -> dict:
     timestamp = utc_iso()
-    existing = database.get_saved_model(user["id"], payload.repo_id)
+    source = payload.source or "huggingface"
+    existing = database.get_saved_model(user["id"], payload.repo_id, source=source)
     try:
         return database.save_model(
             {
                 "id": existing["id"] if existing else uuid.uuid4().hex,
                 "user_id": user["id"],
                 "repo_id": payload.repo_id,
+                "source": source,
                 "note": payload.note.strip(),
                 "metadata_json": json.dumps(safe_saved_metadata(payload.metadata)),
                 "created_at": existing["created_at"] if existing else timestamp,
@@ -1704,12 +1909,16 @@ def save_model(payload: SavedModelRequest, user: WriteUser) -> dict:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 @app.delete("/api/saved-models/{repo_id:path}")
-def unsave_model(repo_id: str, user: WriteUser) -> dict:
+def unsave_model(
+    repo_id: str,
+    user: WriteUser,
+    source: Annotated[str, Query(max_length=32)] = "huggingface",
+) -> dict:
     try:
         validated = validate_repo_id(repo_id)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
-    if not database.delete_saved_model(user["id"], validated):
+    if not database.delete_saved_model(user["id"], validated, source=source):
         raise HTTPException(status_code=404, detail="Saved model not found.")
     return {"status": "removed"}
 

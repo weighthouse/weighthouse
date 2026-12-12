@@ -27,7 +27,7 @@ def _boolean(name: str, default: bool) -> bool:
 @dataclass(frozen=True)
 class Settings:
     app_name: str = os.getenv("APP_NAME", BRAND.display_name)
-    app_version: str = os.getenv("APP_VERSION", "2.0.1")
+    app_version: str = os.getenv("APP_VERSION", "2.1.0")
     model_storage: Path = Path(os.getenv("MODEL_STORAGE", "/models")).expanduser().resolve()
     model_storage_backend: str = os.getenv("MODEL_STORAGE_BACKEND", "filesystem").strip().lower()
     data_dir: Path = Path(os.getenv("DATA_DIR", "/data")).expanduser().resolve()
@@ -37,6 +37,16 @@ class Settings:
     )
     hf_endpoint: str = os.getenv("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
     hf_token: str | None = os.getenv("HF_TOKEN") or None
+    # ModelScope is opt-in (ENABLE_MODELSCOPE=true); with the unset endpoint
+    # the SDK probes modelscope.cn and falls back to the international site
+    # for repositories it cannot find there. MODELSCOPE_ENDPOINT pins either.
+    modelscope_endpoint: str | None = os.getenv("MODELSCOPE_ENDPOINT") or None
+    enable_modelscope: bool = _boolean("ENABLE_MODELSCOPE", False)
+    disable_huggingface: bool = _boolean("DISABLE_HUGGINGFACE", False)
+    # Advanced: a JSON list of source objects; replaces the built-in
+    # Hugging Face / ModelScope profiles. Secrets stay in the environment —
+    # entries reference variables via token_env, never inline.
+    sources_json: str | None = os.getenv("SOURCES_JSON") or None
     max_concurrent_downloads: int = _positive_int("MAX_CONCURRENT_DOWNLOADS", 2, 8)
     download_workers_per_job: int = _positive_int("DOWNLOAD_WORKERS_PER_JOB", 4, 16)
     download_max_attempts: int = _positive_int("DOWNLOAD_MAX_ATTEMPTS", 3, 10)
@@ -126,10 +136,15 @@ def validate_repo_id(repo_id: str) -> str:
         raise ValueError("Repository ID must use the form owner/model-name.")
     return value
 
-def repository_path(repo_id: str, root: Path | None = None) -> Path:
+def repository_path(
+    repo_id: str, root: Path | None = None, source: str = "huggingface"
+) -> Path:
+    from .sources import validate_source_id
+
     validated = validate_repo_id(repo_id)
+    safe_source = validate_source_id(source)
     storage_root = (root or settings.model_storage).resolve()
-    target = (storage_root / validated).resolve()
+    target = (storage_root / safe_source / validated).resolve()
     if storage_root != target and storage_root not in target.parents:
         raise ValueError("Repository path escapes the configured model storage.")
     return target

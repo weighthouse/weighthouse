@@ -6,7 +6,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from pathlib import PurePosixPath
+
 from .config import Settings, validate_repo_id
+from .sources import SOURCE_HUGGINGFACE, SOURCE_USER_UPLOAD, SOURCE_ID_PATTERN
 from .database import Database
 from .locations import StorageLocation, find_location
 from .gguf import gguf_parameter_count
@@ -27,6 +30,25 @@ WEIGHT_EXTENSIONS = {
 UNSAFE_EXTENSIONS = {".bin", ".pt", ".pth", ".pkl", ".pickle", ".ckpt"}
 CONFIG_FILES = {"config.json", "model_index.json", "tokenizer.json", "params.json"}
 
+
+def _manifest_source(value: object) -> str | None:
+    source = str(value or "").strip()
+    if source == SOURCE_USER_UPLOAD:
+        return source
+    if SOURCE_ID_PATTERN.fullmatch(source):
+        return source
+    return None
+
+def _split_relative(relative: str) -> tuple[str | None, str]:
+    parts = PurePosixPath(relative).parts
+    if len(parts) >= 3 and SOURCE_ID_PATTERN.fullmatch(parts[0]):
+        remainder = "/".join(parts[1:])
+        try:
+            validate_repo_id(remainder)
+            return parts[0], remainder
+        except ValueError:
+            pass
+    return None, relative
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -139,8 +161,9 @@ class LocalModelIndexer:
         relative = resolved.relative_to(storage).as_posix()
         manifest = read_manifest(resolved)
         config = parse_json(resolved / "config.json")
+        prefix_source, repo_rel = _split_relative(relative)
         repo_id = manifest.get("repo_id") or (
-            relative if "/" in relative else f"local/{relative}"
+            repo_rel if "/" in repo_rel else f"local/{repo_rel}"
         )
         try:
             validate_repo_id(repo_id)
@@ -151,7 +174,12 @@ class LocalModelIndexer:
             raise ValueError(
                 f"Manifest names an invalid repository id: {repo_id}"
             ) from error
-        if manifest.get("source") == "user-upload":
+        source = (
+            _manifest_source(manifest.get("source"))
+            or prefix_source
+            or SOURCE_HUGGINGFACE
+        )
+        if source == SOURCE_USER_UPLOAD:
             owner_id = manifest.get("owner_id")
             if (
                 not owner_id
@@ -184,6 +212,7 @@ class LocalModelIndexer:
                     "vocab_size": config.get("vocab_size"),
                 }
             ),
+            "source": source,
             "source_url": manifest.get("source_url"),
             "managed": 1 if manifest else 0,
             "storage_backend": manifest.get("storage_backend") or "filesystem",
@@ -193,7 +222,7 @@ class LocalModelIndexer:
             "parameter_count": gguf_parameter_count(gguf) if gguf else None,
         }
         self.database.upsert_local_model(record)
-        return self.database.get_local_model(repo_id)
+        return self.database.get_local_model(repo_id, source=record["source"])
 
     def index_remote(self, model: dict[str, Any]) -> dict[str, Any] | None:
         record = {
@@ -210,6 +239,7 @@ class LocalModelIndexer:
             "license": model.get("license"),
             "tags_json": json.dumps(model.get("tags") or []),
             "config_json": json.dumps(model.get("config") or {}),
+            "source": _manifest_source(model.get("source")),
             "source_url": model.get("source_url"),
             "managed": int(bool(model.get("managed", True))),
             "storage_backend": "s3",
@@ -218,15 +248,26 @@ class LocalModelIndexer:
             "parameter_count": model.get("parameter_count"),
         }
         self.database.upsert_local_model(record)
-        return self.database.get_local_model(model["repo_id"])
+        return self.database.get_local_model(
+            model["repo_id"], source=record["source"]
+        )
 
     def scan(self) -> dict[str, Any]:
         indexed = []
         paths: set[str] = set()
-        seen_repos: set[str] = set()
+        seen_repos: set[tuple[str, str]] = set()
         for candidate in self._candidates() or []:
-            repo_id = self._candidate_repo_id(candidate)
-            if repo_id in seen_repos:
+            prefix_source, repo_rel = _split_relative(
+                self._candidate_relative(candidate)
+            )
+            manifest_source = _manifest_source(
+                read_manifest(candidate).get("source")
+            )
+            seen_key = (
+                manifest_source or prefix_source or SOURCE_HUGGINGFACE,
+                repo_rel,
+            )
+            if seen_key in seen_repos:
                 # One repo lives at one location at a time. The first
                 # declared location wins deterministically; an identical
                 # tree at a later root is skipped, never re-recorded.
@@ -236,22 +277,18 @@ class LocalModelIndexer:
             except (OSError, ValueError):
                 continue
             if model:
-                seen_repos.add(model["repo_id"])
+                seen_repos.add((model["source"], model["repo_id"]))
                 indexed.append(model)
                 paths.add(model["relative_path"])
         self.database.prune_local_models(paths)
         return {"count": len(indexed), "models": indexed, "scanned_at": utc_now()}
 
-    def _candidate_repo_id(self, candidate: Path) -> str:
-        manifest = read_manifest(candidate)
-        if manifest.get("repo_id"):
-            return str(manifest["repo_id"])
+    def _candidate_relative(self, candidate: Path) -> str:
         try:
             _, storage = self._owning_location(candidate.resolve())
-            relative = candidate.resolve().relative_to(storage).as_posix()
+            return candidate.resolve().relative_to(storage).as_posix()
         except ValueError:
-            relative = candidate.resolve().name
-        return relative if "/" in relative else f"local/{relative}"
+            return candidate.resolve().name
 
     def _owning_location_for_model(self, model: dict[str, Any]) -> tuple[str, Path]:
         """Resolve the declared root a stored record points at.
@@ -267,8 +304,14 @@ class LocalModelIndexer:
             return declared.name, declared.root
         return "primary", self.settings.model_storage
 
-    def files_for_model(self, repo_id: str, limit: int = 500) -> dict[str, Any] | None:
-        model = self.database.get_local_model(repo_id)
+    def files_for_model(
+        self, repo_id: str, limit: int = 500, *, source: str | None = None
+    ) -> dict[str, Any] | None:
+        if source is not None:
+            model = self.database.get_local_model(repo_id, source=source)
+        else:
+            matches = self.database.find_local_models(repo_id)
+            model = matches[0] if len(matches) == 1 else None
         if not model:
             return None
         name, root = self._owning_location_for_model(model)

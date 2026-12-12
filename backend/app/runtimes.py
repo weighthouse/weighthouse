@@ -264,12 +264,13 @@ class RuntimeManager:
         if not target:
             raise ValueError("Runtime target not found.")
         repo_id = validate_repo_id(model["repo_id"])
+        source = str(model.get("source") or "huggingface")
         if not model.get("cached"):
             raise ValueError("Restore this model to the local cache before loading it.")
-        root = repository_path(repo_id, self.settings.model_storage)
+        root = repository_path(repo_id, self.settings.model_storage, source=source)
         if not root.is_dir():
             raise ValueError("The model is not present in the local cache.")
-        if self.database.find_active_runtime_job(target.id, repo_id):
+        if self.database.find_active_runtime_job(target.id, repo_id, source=source):
             raise ValueError(
                 f"{repo_id} already has an active job for {target.name}."
             )
@@ -294,6 +295,7 @@ class RuntimeManager:
                     "target_id": target.id,
                     "target_name": target.name,
                     "target_kind": target.kind,
+                    "source": source,
                     "repo_id": repo_id,
                     "runtime_model_name": name,
                     "source_file": selected_source,
@@ -406,7 +408,11 @@ class RuntimeManager:
     def _run_ollama(
         self, client: httpx.Client, target: RuntimeTarget, job: dict[str, Any]
     ) -> None:
-        root = repository_path(job["repo_id"], self.settings.model_storage)
+        root = repository_path(
+            job["repo_id"],
+            self.settings.model_storage,
+            source=job.get("source") or "huggingface",
+        )
         files = ollama_files(root, job.get("source_file"))
         self._update(
             job["id"],
@@ -473,7 +479,9 @@ class RuntimeManager:
         self, client: httpx.Client, target: RuntimeTarget, job: dict[str, Any]
     ) -> None:
         assert target.remote_model_root is not None
-        model = self.database.get_local_model(job["repo_id"])
+        model = self.database.get_local_model(
+            job["repo_id"], source=job.get("source") or "huggingface"
+        )
         if not model or not model.get("cached"):
             raise ValueError("The model is no longer present in the local cache.")
         mapped_path = remote_model_path(

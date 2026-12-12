@@ -261,7 +261,7 @@ def test_preview_picks_pinned_then_latest_per_copy(database: Database):
           note_id="k1", created_at="2026-09-27T01:00:00+00:00", pinned=True)
     _note(database, "acme/rocket", "keeper", "newer unpinned",
           note_id="k2", created_at="2026-09-27T03:00:00+00:00")
-    preview = database.note_previews("keeper", False)["acme/rocket"]
+    preview = database.note_previews("keeper", False)["huggingface:acme/rocket"]
     assert preview["body"] == "old"
     assert preview["pinned"] is True
 
@@ -272,7 +272,7 @@ def test_preview_without_pin_prefers_the_latest_entry(database: Database):
           note_id="k1", created_at="2026-09-27T01:00:00+00:00")
     _note(database, "acme/rocket", "keeper", "later",
           note_id="k2", created_at="2026-09-27T02:00:00+00:00")
-    preview = database.note_previews("keeper", False)["acme/rocket"]
+    preview = database.note_previews("keeper", False)["huggingface:acme/rocket"]
     assert preview["body"] == "later"
 
 
@@ -283,10 +283,10 @@ def test_preview_respects_privacy_per_copy_and_viewer(database: Database):
     previews = database.note_previews("jacksparrow", False)
     assert previews == {}
     admin_preview = database.note_previews("keeper", True)
-    assert admin_preview["acme/rocket"]["body"] == "keeper private"
+    assert admin_preview["huggingface:acme/rocket"]["body"] == "keeper private"
     database.set_model_note_shared("k1", True, "2026-09-27T02:00:00+00:00")
     member_preview = database.note_previews("jacksparrow", False)
-    assert member_preview["acme/rocket"]["author_name"] == "Keeper"
+    assert member_preview["huggingface:acme/rocket"]["author_name"] == "Keeper"
 
 
 # ---------------------------------------------------------------------

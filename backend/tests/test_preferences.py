@@ -193,3 +193,45 @@ def test_write_route_translates_contract_errors_to_400(
             {"id": "keeper"},
         )
     assert caught.value.status_code == 400
+
+
+def test_explore_object_round_trips(database: Database):
+    prefs = {
+        "explore": {
+            "source": "modelscope",
+            "sort": "downloads",
+            "task": "text-generation",
+            "library": "transformers",
+            "parameters": "min:1B,max:7B",
+        }
+    }
+    database.set_user_preferences("keeper", prefs, "2026-09-27T01:00:00+00:00")
+    assert database.get_user_preferences("keeper") == prefs
+
+
+def test_explore_accepts_partial_objects():
+    assert validate_user_preferences({"explore": {"source": "modelscope"}}) == {
+        "explore": {"source": "modelscope"}
+    }
+
+
+def test_explore_rejects_unknown_subkeys():
+    with pytest.raises(ValueError):
+        validate_user_preferences({"explore": {"grid": "cards"}})
+
+
+@pytest.mark.parametrize(
+    "explore",
+    [
+        {"sort": "magic"},
+        {"source": "x" * 33},
+        {"task": "x" * 101},
+        {"library": "x" * 101},
+        {"parameters": "x" * 33},
+        {"source": 42},
+        "modelscope",
+    ],
+)
+def test_explore_rejects_bad_shapes(explore):
+    with pytest.raises(ValueError):
+        validate_user_preferences({"explore": explore})

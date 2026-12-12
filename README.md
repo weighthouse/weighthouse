@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>A self-hosted model library.</b><br>
-  Download Hugging Face models onto storage you control. Pin revisions, verify local copies, track upstream changes, and move models between storage locations. Use the web interface yourself, or give AI agents scoped access through the built-in MCP server and API.
+  Download Hugging Face or ModelScope models onto storage you control. Pin revisions, verify local copies, track upstream changes, and move models between storage locations. Use the web interface yourself, or give AI agents scoped access through the built-in MCP server and API.
 </p>
 
 ![Weighthouse Library filtered to speech models, showing local sizes, file counts, and available updates](docs/images/library-speech-models.png)
@@ -21,7 +21,7 @@
     <td valign="top"><strong>Storage locations</strong><br>Move managed models between named filesystem locations; optional S3-compatible backend.</td>
   </tr>
   <tr>
-    <td valign="top"><strong>Model discovery</strong><br>Search and filter Hugging Face repositories; inspect GGUF metadata without downloading weights.</td>
+    <td valign="top"><strong>Model discovery</strong><br>Search and filter Hugging Face or ModelScope repositories; inspect GGUF metadata without downloading weights.</td>
     <td valign="top"><strong>Library organization</strong><br> models already on disk; save Hub models, organize collections, and keep per-model notes.</td>
   </tr>
   <tr>
@@ -62,6 +62,7 @@ All you need to do is pull the new Docker image. If you use the default SQLite d
 | | |
 |---|---|
 | [Deployment](deploy/README.md) | How to deploy Weighthouse using Docker Compose, Docker Desktop, or compiling from source |
+| [Sources](docs/sources.md) | Hugging Face and ModelScope, what a source is, per-source copies, the nested storage layout |
 | [Storage](docs/storage.md) | The model folder, hand-added models (uploads), named locations, S3 storage, moving a host, backups |
 | [Downloads](docs/downloads.md) | Download modes, gated models, watchlist and updates, GGUF inspection |
 | [Accounts](docs/accounts.md) | Members, saved models and notes, local uploads |
@@ -69,12 +70,19 @@ All you need to do is pull the new Docker image. If you use the default SQLite d
 | [Agent API](docs/agent-api.md) | API keys and the MCP endpoint for local agents |
 | [Development](docs/development.md) | Running from a source checkout, tests |
 
-## What's new in 2.0.1
+## What's new in 2.1.0
 
-- Clearer download errors, with compact failed rows, expandable details, and copyable diagnostics.
-- Predictable download ordering: restarted jobs join the queue at the end, and their latest results appear at the top of History.
-- State sorting in Explore and Library, plus sortable columns in Watched.
-- Fixed model moves between filesystems placing files inside an extra directory.
+- ModelScope as a first-class source alongside Hugging Face. Enable it with `ENABLE_MODELSCOPE=true` and `MODELSCOPE_API_TOKEN`; opt out of Hugging Face with `DISABLE_HUGGINGFACE=true`. Sources carry their own identity end to end — copies, notes, watches, saved entries, and update diffs are scoped per source — and the Explore page offers a source switcher whose controls adapt to the active source's capabilities. See docs/sources.md.
+- The library list can be filtered by source.
+- The model page links copies of the same repository stored from other sources, and the Explore download path notes when you've already downloaded the repository from another source.
+- Storage now nests repositories under their source (`models/huggingface/...`, `models/modelscope/...`, `models/user-upload/...`). Flat layouts keep working; the indexer reads both layouts.
+- A one-shot migration tool nests pre-existing flat model copies into the per-source layout (`python -m app.layout_migration`). Settings pane has a warning banner about the pre-2.1.0 layout for administrators that disappears once they've migrated. The migration tool supports a non-destructive ``--dry-run` option.
+
+### Changed
+
+- Source selection flows through downloads, watches, saved models, and the local-model API. Ambiguous repository names resolve to the requested copy via `?source=` and report the candidates when they do not.
+- Each source publishes capability flags in `/api/health`; the UI shows only the controls the selected source supports (i.e., for ModelScope: no trending sort, no parameter buckets).
+- Explore page filter & view preference state automatically saved
 
 See the [full changelog](CHANGELOG.md) for details and earlier releases.
 

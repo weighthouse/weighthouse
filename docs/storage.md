@@ -2,19 +2,25 @@
 
 ## The model folder
 
-`MODEL_STORAGE_PATH` in `.env` is the host directory that holds model files. The container sees it as `/models`. Managed repositories live in a plain hierarchy:
+`MODEL_STORAGE_PATH` in `.env` is the host directory that holds model files. The container sees it as `/models`. Managed repositories live in a per-source hierarchy:
 
 ```text
 models/
-  organization/
-    repository/
-      .modelmanifest.json
-      config.json
-      model.safetensors
+  huggingface/
+    organization/
+      repository/
+        .modelmanifest.json
+        config.json
+        model.safetensors
+        ...
+  modelscope/
+    ...
+  user-upload/
+    your-username/
       ...
 ```
 
-That layout is portable — any tool that accepts a local Hugging Face repository path can read it.
+That layout is portable — any tool that accepts a local repository path can read it. Copies made by earlier versions sit flat next to the nested tree; the indexer reads both shapes, and `python -m app.layout_migration` moves them into the nested layout — see [Sources](sources.md).
 
 ## Adding models by hand
 

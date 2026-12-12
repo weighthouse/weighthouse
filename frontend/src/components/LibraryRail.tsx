@@ -74,6 +74,15 @@ export function LibraryRail({ facets, active, onToggle, onPick, onClear }: Libra
       </div>
       {facets && (
         <>
+          {facets.sources && facets.sources.length > 1 && (
+            <FacetGroup
+              label="Source"
+              buckets={facets.sources}
+              selected={active.source}
+              facetKey="source"
+              onPick={onPick}
+            />
+          )}
           <FacetGroup
             label="Task"
             buckets={facets.tasks}

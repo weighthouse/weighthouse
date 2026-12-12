@@ -10,6 +10,7 @@ from typing import Any, Iterable
 from urllib.parse import urlsplit, urlunsplit
 
 from .config import Settings, repository_path, validate_repo_id
+from .sources import SOURCE_HUGGINGFACE, SOURCE_ID_PATTERN
 from .indexer import UNSAFE_EXTENSIONS
 from .library_files import LEGACY_PART_SUFFIXES, PART_SUFFIX
 from .manifests import (
@@ -77,7 +78,9 @@ class FilesystemModelStorage:
             "error": None,
         }
 
-    def sync_repository(self, repo_id: str, root: Path) -> str | None:
+    def sync_repository(
+        self, repo_id: str, root: Path, *, source: str = SOURCE_HUGGINGFACE
+    ) -> str | None:
         return None
 
     def delete_repository(self, repo_id: str) -> None:
@@ -94,10 +97,14 @@ class FilesystemModelStorage:
     ) -> dict[str, Any] | None:
         return None
 
-    def restore_repository(self, repo_id: str) -> Path:
+    def restore_repository(
+        self, repo_id: str, *, source: str = SOURCE_HUGGINGFACE
+    ) -> Path:
         raise ValueError("This model is not stored in S3.")
 
-    def evict_repository_cache(self, repo_id: str) -> None:
+    def evict_repository_cache(
+        self, repo_id: str, *, source: str = SOURCE_HUGGINGFACE
+    ) -> None:
         raise ValueError("Filesystem models do not have a separate durable copy.")
 
 
@@ -259,9 +266,11 @@ class S3ModelStorage(FilesystemModelStorage):
                 files.append((path, path.relative_to(root).as_posix()))
         return files
 
-    def sync_repository(self, repo_id: str, root: Path) -> str:
+    def sync_repository(
+        self, repo_id: str, root: Path, *, source: str = SOURCE_HUGGINGFACE
+    ) -> str:
         validated = validate_repo_id(repo_id)
-        expected_root = repository_path(validated, self.settings.model_storage)
+        expected_root = repository_path(validated, self.settings.model_storage, source=source)
         if root.resolve() != expected_root:
             raise ValueError("Repository cache path does not match its repository ID.")
         manifest = read_manifest(root)
@@ -366,12 +375,16 @@ class S3ModelStorage(FilesystemModelStorage):
                 or manifest.get("repo_id") != repo_id
             ):
                 continue
-            cache_root = repository_path(repo_id, self.settings.model_storage)
+            source = str(manifest.get("source") or "").strip()
+            if not SOURCE_ID_PATTERN.fullmatch(source):
+                source = SOURCE_HUGGINGFACE
+            cache_root = repository_path(repo_id, self.settings.model_storage, source=source)
             cached = read_manifest(cache_root).get("status") == "complete"
             records.append(
                 {
                     "repo_id": repo_id,
-                    "relative_path": repo_id,
+                    "source": source,
+                    "relative_path": f"{source}/{repo_id}",
                     "size_bytes": int(manifest.get("total_bytes") or 0),
                     "file_count": int(manifest.get("file_count") or 0),
                     "modified_at": (
@@ -431,7 +444,9 @@ class S3ModelStorage(FilesystemModelStorage):
             "truncated": len(files) >= limit,
         }
 
-    def restore_repository(self, repo_id: str) -> Path:
+    def restore_repository(
+        self, repo_id: str, *, source: str = SOURCE_HUGGINGFACE
+    ) -> Path:
         validated = validate_repo_id(repo_id)
         manifest = self.repository_manifest(validated)
         if not manifest or manifest.get("status") != "complete":
@@ -440,7 +455,7 @@ class S3ModelStorage(FilesystemModelStorage):
         objects = list(self._objects(prefix))
         if not objects:
             raise FileNotFoundError("The S3 repository is empty.")
-        root = repository_path(validated, self.settings.model_storage)
+        root = repository_path(validated, self.settings.model_storage, source=source)
         with self._lock:
             root.mkdir(parents=True, exist_ok=True)
             ordered = sorted(
@@ -475,12 +490,14 @@ class S3ModelStorage(FilesystemModelStorage):
                 partial.replace(target)
         return root
 
-    def evict_repository_cache(self, repo_id: str) -> None:
+    def evict_repository_cache(
+        self, repo_id: str, *, source: str = SOURCE_HUGGINGFACE
+    ) -> None:
         with self._lock:
             manifest = self.repository_manifest(repo_id)
             if not manifest or manifest.get("status") != "complete":
                 raise ValueError("The local cache cannot be removed until S3 has a complete copy.")
-            root = repository_path(repo_id, self.settings.model_storage)
+            root = repository_path(repo_id, self.settings.model_storage, source=source)
             if root.exists():
                 shutil.rmtree(root)
 

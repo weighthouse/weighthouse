@@ -116,6 +116,10 @@ def tool_definitions() -> list[dict[str, Any]]:
                     },
                     "task": {"type": "string", "description": "Pipeline tag filter."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                    "source": {
+                        "type": "string",
+                        "description": "Source id; defaults to the deployment's primary source.",
+                    },
                 },
             },
             "annotations": {"readOnlyHint": True, "openWorldHint": True},
@@ -132,6 +136,10 @@ def tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "repo_id": {"type": "string", "description": "org/name on the Hub."},
                     "revision": {"type": "string", "description": "Branch or tag, default main."},
+                    "source": {
+                        "type": "string",
+                        "description": "Source id; defaults to the deployment's primary source.",
+                    },
                 },
                 "required": ["repo_id"],
             },
@@ -219,6 +227,10 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "include_patterns": {"type": "array", "items": {"type": "string"}},
                     "exclude_patterns": {"type": "array", "items": {"type": "string"}},
                     "exclude_unsafe": {"type": "boolean"},
+                    "source": {
+                        "type": "string",
+                        "description": "Source id; defaults to the deployment's primary source.",
+                    },
                 },
                 "required": ["repo_id"],
             },
@@ -248,6 +260,10 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "watch": {
                         "type": "boolean",
                         "description": "Also watch the repository for updates (default true).",
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": "Source id; defaults to the deployment's primary source.",
                     },
                 },
                 "required": ["repo_id"],
@@ -390,6 +406,19 @@ def _require_scope(scopes: set[str], required: str) -> None:
         )
 
 
+def _resolve_source(services: McpServices, args: dict[str, Any]) -> str | None:
+    requested = str(args.get("source") or "").strip() or None
+    hub = services.hub
+    registry = getattr(hub, "sources", None)
+    if registry is None:
+        return requested
+    try:
+        profile = registry.resolve(requested)
+    except Exception as error:
+        raise McpToolError(str(error)) from error
+    return profile.id
+
+
 def _visible_model(services: McpServices, user: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     repo_id = str(args.get("repo_id") or "")
     try:
@@ -398,10 +427,16 @@ def _visible_model(services: McpServices, user: dict[str, Any], args: dict[str, 
         validated = validate_repo_id(repo_id)
     except ValueError as error:
         raise McpToolError(str(error)) from error
-    model = services.database.get_visible_local_model(user["id"], validated)
-    if not model:
+    rows = services.database.find_visible_local_models(user["id"], validated)
+    if not rows:
         raise McpToolError(f"Local model not found: {repo_id}")
-    return model
+    if len(rows) > 1:
+        names = ", ".join(sorted(row["source"] for row in rows))
+        raise McpToolError(
+            f"This repository is stored from more than one source ({names}); "
+            "specify which copy you mean with a source."
+        )
+    return rows[0]
 
 
 def _model_root(services: McpServices, model: dict[str, Any]) -> Path:
@@ -426,19 +461,33 @@ def _tool_search_models(services: McpServices, user: dict[str, Any], args: dict[
     if sort not in ("trending", "downloads", "updated", "likes"):
         raise McpToolError("sort must be trending, downloads, updated, or likes.")
     limit = int(args.get("limit") or 30)
-    items = services.hub.search_models(
-        str(args.get("query") or ""),
-        sort,
-        str(args.get("task") or ""),
-        "",
-        "",
-        "",
-        max(1, min(limit, 50)),
-    )
-    local_ids = {model["repo_id"] for model in services.database.list_local_models()}
+    source = _resolve_source(services, args)
+    bounded = max(1, min(limit, 50))
+    try:
+        items = services.hub.search_models(
+            str(args.get("query") or ""),
+            sort,
+            str(args.get("task") or ""),
+            "",
+            "",
+            "",
+            bounded,
+            source=source,
+        )
+    except ValueError as error:
+        raise McpToolError(str(error)) from error
+    except Exception as error:
+        raise McpToolError(f"Hub search failed: {error}") from error
+    local_ids = {
+        model["repo_id"]
+        for model in services.database.list_local_models()
+        if source is None or model.get("source") == source
+    }
+    resolved = source or getattr(services.hub, "primary_id", None) or "huggingface"
     for item in items:
         item["local"] = item["id"] in local_ids
-    return {"items": items, "count": len(items)}
+        item["source"] = resolved
+    return {"items": items, "count": len(items), "source": resolved}
 
 
 def _tool_model_details(services: McpServices, user: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
@@ -449,8 +498,18 @@ def _tool_model_details(services: McpServices, user: dict[str, Any], args: dict[
         validated = validate_repo_id(repo_id)
     except ValueError as error:
         raise McpToolError(str(error)) from error
-    details = services.hub.model_details(validated, str(args.get("revision") or "main"))
-    details["local"] = services.database.get_local_model(validated) is not None
+    source = _resolve_source(services, args)
+    try:
+        details = services.hub.model_details(
+            validated, str(args.get("revision") or "main"), source=source
+        )
+    except Exception as error:
+        raise McpToolError(f"Hub details failed: {error}") from error
+    resolved = source or getattr(services.hub, "primary_id", None) or "huggingface"
+    details["local"] = bool(
+        services.database.find_local_models(validated, source=resolved)
+    )
+    details["source"] = resolved
     return details
 
 
@@ -471,7 +530,7 @@ def _tool_model_files(services: McpServices, user: dict[str, Any], args: dict[st
         if not remote:
             raise McpToolError(f"S3 model files were not found for {model['repo_id']}.")
         return remote
-    result = services.indexer.files_for_model(model["repo_id"])
+    result = services.indexer.files_for_model(model["repo_id"], source=model["source"])
     if not result:
         raise McpToolError(f"Local model not found: {model['repo_id']}")
     return result
@@ -544,11 +603,14 @@ def _tool_plan_download(services: McpServices, user: dict[str, Any], args: dict[
         )
     except SelectionError as error:
         raise McpToolError(str(error)) from error
-    target = repository_path(validated, services.settings.model_storage)
+    source = _resolve_source(services, args)
+    target = repository_path(validated, services.settings.model_storage, source=source or "huggingface")
     try:
-        details = services.downloads.hub.model_details(validated, options["revision"])
+        details = services.downloads.hub.model_details(
+            validated, options["revision"], source=source
+        )
         plan, _ = services.downloads._plan(
-            validated, options["revision"], selection, target, details
+            validated, options["revision"], selection, target, details, source or "huggingface"
         )
     except Exception as error:
         raise McpToolError(f"Planning failed: {error}") from error
@@ -557,6 +619,7 @@ def _tool_plan_download(services: McpServices, user: dict[str, Any], args: dict[
 
 def _tool_queue_download(services: McpServices, user: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     options = _download_options(args)
+    source = _resolve_source(services, args)
     try:
         job = services.downloads.queue(
             str(args.get("repo_id") or ""),
@@ -567,6 +630,7 @@ def _tool_queue_download(services: McpServices, user: dict[str, Any], args: dict
             exclude_unsafe=options["exclude_unsafe"],
             custom_include=options["custom_include"],
             custom_exclude=options["custom_exclude"],
+            source=source,
         )
     except ValueError as error:
         raise McpToolError(str(error)) from error
@@ -576,7 +640,7 @@ def _tool_queue_download(services: McpServices, user: dict[str, Any], args: dict
         # subscription must not misreport the queued download.
         if services.watch_ensure is not None:
             try:
-                services.watch_ensure(str(args.get("repo_id") or ""), user["id"])
+                services.watch_ensure(str(args.get("repo_id") or ""), user["id"], source=source)
             except WatchError as error:
                 result["watch_error"] = str(error)
     return result
@@ -602,7 +666,7 @@ def _tool_queue_update(services: McpServices, user: dict[str, Any], args: dict[s
     if services.tracked_update_diff is None:
         raise McpToolError("Update application is not available in this deployment.")
     model = _visible_model(services, user, args)
-    if services.database.find_active_download(model["repo_id"]):
+    if services.database.find_active_download(model["repo_id"], source=model["source"]):
         raise McpToolError("Wait for the active download to finish before updating this model.")
     diff = services.tracked_update_diff(model, _model_root(services, model))
     requested = args.get("paths")
@@ -649,7 +713,7 @@ def _tool_move_copy(services: McpServices, user: dict[str, Any], args: dict[str,
         raise McpToolError(
             "S3-backed copies are moved by restoring or evicting the local cache instead."
         )
-    if services.database.find_active_download(model["repo_id"]):
+    if services.database.find_active_download(model["repo_id"], source=model["source"]):
         raise McpToolError("Wait for the active download to finish before moving this model.")
     source = _require_declared(services, str(model.get("location") or "primary"))
     destination = _require_declared(services, str(args.get("destination") or ""))
@@ -680,7 +744,7 @@ def _tool_delete_files(services: McpServices, user: dict[str, Any], args: dict[s
     if len(paths) > 200:
         raise McpToolError("Delete at most 200 files per call.")
     model = _visible_model(services, user, args)
-    if services.database.find_active_download(model["repo_id"]):
+    if services.database.find_active_download(model["repo_id"], source=model["source"]):
         raise McpToolError("Wait for the active download to finish before deleting files.")
     try:
         summary = delete_selected_files(
@@ -707,7 +771,7 @@ def _tool_delete_copy(services: McpServices, user: dict[str, Any], args: dict[st
             "remove an entire stored copy."
         )
     model = _visible_model(services, user, args)
-    if services.database.find_active_download(model["repo_id"]):
+    if services.database.find_active_download(model["repo_id"], source=model["source"]):
         raise McpToolError("Wait for the active download to finish before deleting this model.")
     try:
         delete_whole_copy(

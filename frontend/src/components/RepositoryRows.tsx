@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import type { HubModel, LocalModel } from '../types'
 import { familyOf } from '../libraryQuery'
+import { SourceBadge } from './SourceBadge'
 import { formatBytes, formatNumber, formatParameterCount, relativeTime, taskLabel } from '../utils'
 
 // ---------- Column customization ----------
@@ -207,8 +208,9 @@ function rowKeyDown(onOpen: () => void) {
 // state, hairline footer with reach numbers and the two quiet actions.
 interface HubRowProps {
   model: HubModel
-  onOpen: (repoId: string) => void
-  onDownload: (repoId: string) => void
+  showSource?: boolean
+  onOpen: (repoId: string, source?: string) => void
+  onDownload: (repoId: string, source?: string) => void
   onSave: (model: HubModel) => void
   queuing?: boolean
   saving?: boolean
@@ -221,19 +223,20 @@ export function HubModelRow({
   onSave,
   queuing,
   saving,
+  showSource = false,
 }: HubRowProps) {
   const owner = familyOf(model.id)
   const name = owner === model.id ? model.id : model.id.slice(owner.length + 1)
   return (
     <article
       className="matrix-card"
-      onClick={() => onOpen(model.id)}
+      onClick={() => onOpen(model.id, model.source)}
       tabIndex={0}
       role="button"
       onKeyDown={(event) => {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault()
-          onOpen(model.id)
+          onOpen(model.id, model.source)
         }
       }}
       aria-label={`Open ${model.id} model details`}
@@ -241,6 +244,7 @@ export function HubModelRow({
       <h3 className="mname">
         {owner !== model.id && <span className="org">{owner}/</span>}
         {name || model.id}
+        {showSource && <SourceBadge source={model.source} initials />}
       </h3>
       {(() => {
         // Glance line: quants when the repo has them (else format),
@@ -291,7 +295,7 @@ export function HubModelRow({
             aria-label={model.local ? `Update ${model.id}` : `Download the full repository for ${model.id}`}
             onClick={(event) => {
               event.stopPropagation()
-              onDownload(model.id)
+              onDownload(model.id, model.source)
             }}
           >
             {model.local ? (
@@ -327,7 +331,7 @@ export function HubModelRow({
 
 interface LocalRowProps {
   model: LocalModel
-  onOpen: (repoId: string) => void
+  onOpen: (repoId: string, source?: string) => void
   updateAvailable?: boolean
 }
 
@@ -342,13 +346,13 @@ export function LocalMatrixCard({ model, onOpen, updateAvailable }: LocalRowProp
   return (
     <article
       className="matrix-card"
-      onClick={() => onOpen(model.repo_id)}
+      onClick={() => onOpen(model.repo_id, model.source)}
       tabIndex={0}
       role="button"
       onKeyDown={(event) => {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault()
-          onOpen(model.repo_id)
+          onOpen(model.repo_id, model.source)
         }
       }}
       aria-label={`Open ${model.repo_id} model details`}
@@ -356,6 +360,7 @@ export function LocalMatrixCard({ model, onOpen, updateAvailable }: LocalRowProp
       <h3 className="mname">
         {owner !== model.repo_id && <span className="org">{owner}/</span>}
         {name}
+        <SourceBadge source={model.source} initials />
       </h3>
       <div className="mfacts">
         <span className="accent">{formatBytes(model.size_bytes)}</span>
@@ -395,7 +400,7 @@ export function LocalMatrixCard({ model, onOpen, updateAvailable }: LocalRowProp
 
 interface LocalRowFullProps {
   model: LocalModel
-  onOpen: (repoId: string) => void
+  onOpen: (repoId: string, source?: string) => void
   visible: string[]
   updateAvailable?: boolean
   underFamily?: boolean
@@ -446,12 +451,13 @@ export function LocalModelRow({ model, onOpen, visible, updateAvailable, underFa
       className={`row${underFamily ? ' under-family' : ''}`}
       role="button"
       tabIndex={0}
-      onClick={() => onOpen(model.repo_id)}
-      onKeyDown={rowKeyDown(() => onOpen(model.repo_id))}
+      onClick={() => onOpen(model.repo_id, model.source)}
+      onKeyDown={rowKeyDown(() => onOpen(model.repo_id, model.source))}
     >
       <span className="c-name">
         {owner !== model.repo_id && <span className="org">{owner}/</span>}
         {name}
+        <SourceBadge source={model.source} initials />
       </span>
       {visibleColumns(LOCAL_COLUMNS, visible).map((column) => (
         <span key={column.id} className={column.align === 'right' ? 'right' : undefined}>
@@ -464,11 +470,12 @@ export function LocalModelRow({ model, onOpen, visible, updateAvailable, underFa
 
 interface HubRowFullProps {
   model: HubModel
-  onOpen: (repoId: string) => void
+  showSource?: boolean
+  onOpen: (repoId: string, source?: string) => void
   visible: string[]
 }
 
-export function HubModelRowFull({ model, onOpen, visible }: HubRowFullProps) {
+export function HubModelRowFull({ model, onOpen, visible, showSource = false }: HubRowFullProps) {
   const owner = familyOf(model.id)
   const name = owner === model.id ? model.id : model.id.slice(owner.length + 1)
   const cells: Record<string, ReactNode> = {
@@ -504,12 +511,13 @@ export function HubModelRowFull({ model, onOpen, visible }: HubRowFullProps) {
       className="row"
       role="button"
       tabIndex={0}
-      onClick={() => onOpen(model.id)}
+      onClick={() => onOpen(model.id, model.source)}
       onKeyDown={rowKeyDown(() => onOpen(model.id))}
     >
       <span className="c-name">
         {owner !== model.id && <span className="org">{owner}/</span>}
         {name || model.id}
+        {showSource && <SourceBadge source={model.source} initials />}
       </span>
       {visibleColumns(HUB_COLUMNS, visible).map((column) => (
         <span key={column.id} className={column.align === 'right' ? 'right' : undefined}>

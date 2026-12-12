@@ -217,7 +217,7 @@ def test_hub_model_detail_merges_local_and_saved_flags(client, sign_in, monkeypa
     monkeypatch.setattr(
         main_module.hub,
         "model_details",
-        lambda repo_id, revision="main": {
+        lambda repo_id, revision="main", **kwargs: {
             "id": repo_id,
             "author": "acme",
             "revision": revision,
@@ -225,7 +225,7 @@ def test_hub_model_detail_merges_local_and_saved_flags(client, sign_in, monkeypa
             "total_bytes": 100,
         },
     )
-    monkeypatch.setattr(main_module.hub, "read_model_card", lambda repo_id, revision="main": "a card")
+    monkeypatch.setattr(main_module.hub, "read_model_card", lambda repo_id, revision="main", **kwargs: "a card")
 
     detail = client.get("/api/hub/models/acme/stored")
     assert detail.status_code == 200, detail.text
@@ -282,7 +282,7 @@ def test_hub_gguf_range_proxies_the_byte_window(client, sign_in, monkeypatch):
     monkeypatch.setattr(
         main_module.hub,
         "read_gguf_range",
-        lambda repo_id, filename, revision, range_header: {
+        lambda repo_id, filename, revision, range_header, **kwargs: {
             "content": b"gguf-bytes",
             "status_code": 206,
             "headers": {"Content-Range": "bytes 0-9/100"},
@@ -300,7 +300,7 @@ def test_hub_gguf_range_proxies_the_byte_window(client, sign_in, monkeypatch):
     monkeypatch.setattr(
         main_module.hub,
         "read_gguf_range",
-        lambda repo_id, filename, revision, range_header: (_ for _ in ()).throw(
+        lambda repo_id, filename, revision, range_header, **kwargs: (_ for _ in ()).throw(
             ValueError("bad range")
         ),
     )
@@ -314,7 +314,7 @@ def test_hub_gguf_range_proxies_the_byte_window(client, sign_in, monkeypatch):
     monkeypatch.setattr(
         main_module.hub,
         "read_gguf_range",
-        lambda repo_id, filename, revision, range_header: (_ for _ in ()).throw(
+        lambda repo_id, filename, revision, range_header, **kwargs: (_ for _ in ()).throw(
             RuntimeError("502, url='https://huggingface.co/acme/tiny/resolve/model.gguf'")
         ),
     )
@@ -333,11 +333,24 @@ def test_hub_gguf_range_proxies_the_byte_window(client, sign_in, monkeypatch):
 def _s3_app(client, monkeypatch):
     s3 = dataclasses.replace(main_module.settings, model_storage_backend="s3", s3_bucket="model-bucket")
     monkeypatch.setattr(main_module, "settings", s3)
-    monkeypatch.setattr(main_module.model_storage, "restore_repository", lambda repo_id: _primary_root() / repo_id)
-    monkeypatch.setattr(main_module.model_storage, "evict_repository_cache", lambda repo_id: None)
+    monkeypatch.setattr(
+        main_module.model_storage,
+        "restore_repository",
+        lambda repo_id, **kwargs: _primary_root() / "huggingface" / repo_id,
+    )
+    monkeypatch.setattr(
+        main_module.model_storage, "evict_repository_cache", lambda repo_id, **kwargs: None
+    )
     monkeypatch.setattr(main_module.model_storage, "list_repository_files", lambda repo_id: {"files": [], "total_bytes": 0})
     monkeypatch.setattr(main_module.indexer, "index_path", lambda root: None)
-    monkeypatch.setattr(main_module.indexer, "files_for_model", lambda repo_id: {"files": [], "model": main_module.database.get_local_model(repo_id)})
+    monkeypatch.setattr(
+        main_module.indexer,
+        "files_for_model",
+        lambda repo_id, **kwargs: {
+            "files": [],
+            "model": main_module.database.get_local_model(repo_id, source=kwargs.get("source") or "huggingface"),
+        },
+    )
     return client
 
 

@@ -42,6 +42,7 @@ def ensure_watch(
     *,
     copy_sha: str | None,
     clock: Any,
+    source: str = "huggingface",
 ) -> dict[str, Any]:
     """Subscribe a user to a repository, capturing the honest baseline.
 
@@ -51,7 +52,7 @@ def ensure_watch(
     repository whose revision cannot be read fails rather than
     silently starting with an empty baseline.
     """
-    existing = database.get_watched_model(user_id, repo_id)
+    existing = database.get_watched_model(user_id, repo_id, source=source)
     if existing:
         return existing
     if copy_sha:
@@ -69,6 +70,7 @@ def ensure_watch(
     record = {
         "id": uuid.uuid4().hex,
         "user_id": user_id,
+        "source": source,
         "repo_id": repo_id,
         "metadata_json": json.dumps(metadata),
         "last_seen_sha": last_seen,
@@ -79,7 +81,7 @@ def ensure_watch(
         "updated_at": timestamp,
     }
     database.create_watched_model(record)
-    return database.get_watched_model(user_id, repo_id)
+    return database.get_watched_model(user_id, repo_id, source=source)
 
 
 def build_watch_payload(
@@ -114,6 +116,7 @@ def build_watch_payload(
             metadata["author"] = (row["repo_id"].split("/", 1) or [""])[0] or None
     return {
         "repo_id": row["repo_id"],
+        "source": row.get("source") or "huggingface",
         "watched_since": row["created_at"],
         "checked_at": row.get("checked_at"),
         "change_detected_at": row.get("changed_at"),
@@ -254,12 +257,26 @@ class WatchPoller:
 
     def check_one(self, row: dict[str, Any], now: str) -> bool:
         """One upstream lookup for one watch. True when reachable."""
+        from .sources import SourceConfigError
+
         try:
-            sha = self._fetch_upstream_sha(row["repo_id"])
+            try:
+                sha = self._fetch_upstream_sha(
+                    row["repo_id"], row.get("source") or "huggingface"
+                )
+            except TypeError:
+                # Fetchers that predate per-source watches take only the repo id.
+                sha = self._fetch_upstream_sha(row["repo_id"])
+        except SourceConfigError:
+            # The deployment no longer has this source enabled: leave the
+            # watch alone rather than score it as an unreachable upstream.
+            return False
         except Exception:
             self.database.record_watch_failure(row["id"], now)
             return False
-        copy = self.database.get_local_model(row["repo_id"])
+        copy = self.database.get_local_model(
+            row["repo_id"], source=row.get("source") or "huggingface"
+        )
         observation = poll_observation(row, copy, str(sha or "").strip() or None, now)
         self.database.record_watch_check(**observation)
         return True

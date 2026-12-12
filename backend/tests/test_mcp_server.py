@@ -67,13 +67,13 @@ def database(tmp_path: Path) -> Database:
 
 def _services(database: Database) -> McpServices:
     stub = SimpleNamespace()
-    stub.search_models = lambda *args: []
-    stub.model_details = lambda *args: {}
-    stub._plan = lambda *args: (None, {})
+    stub.search_models = lambda *args, **kwargs: []
+    stub.model_details = lambda *args, **kwargs: {}
+    stub._plan = lambda *args, **kwargs: (None, {})
     stub.queue = lambda *a, **kw: {}
-    stub.files_for_model = lambda repo_id: {"model": repo_id, "files": []}
+    stub.files_for_model = lambda repo_id, **kwargs: {"model": repo_id, "files": []}
     stub.list_repository_files = lambda repo_id: {"model": repo_id, "files": []}
-    stub.sync_repository = lambda *args: None
+    stub.sync_repository = lambda *args, **kwargs: None
     stub.health = lambda: {}
     location = SimpleNamespace(name="primary", root=Path("/models"))
     return McpServices(

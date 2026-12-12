@@ -48,12 +48,14 @@ export function taskLabel(task?: string | null): string {
 
 // Every door into the model page builds its address here, so the link
 // shape lives in exactly one place. Owner and name are percent-encoded
-// separately; the slash stays literal as the route separator.
-export function modelHref(repoId: string): string {
+// separately; the slash stays literal as the route separator. The copy's
+// source rides along as a query parameter when it is not the deployment default, or whenever the caller wants to pin the copy unambiguously.
+export function modelHref(repoId: string, source?: string | null): string {
   const [owner, ...rest] = repoId.split('/')
   const name = rest.join('/')
   if (!owner || !name) return '/models'
-  return `/model/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`
+  const base = `/model/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`
+  return source ? `${base}?source=${encodeURIComponent(source)}` : base
 }
 
 // Parameter counts render the way people say them: 70B, 12.5B, 809M.

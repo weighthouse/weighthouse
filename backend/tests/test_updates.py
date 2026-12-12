@@ -327,7 +327,7 @@ def _update_manager(tmp_path, files, sha="sha-new"):
         )
 
         @staticmethod
-        def model_details(repo_id: str, revision: str):
+        def model_details(repo_id: str, revision: str, **kwargs):
             assert revision == sha
             return {
                 "sha": sha,
@@ -369,7 +369,7 @@ def _update_manager(tmp_path, files, sha="sha-new"):
             for path in paths
         ]
 
-    return manager, await_terminal, settings.model_storage / "acme" / "tiny", stub_dry_run
+    return manager, await_terminal, settings.model_storage / "huggingface" / "acme" / "tiny", stub_dry_run
 
 
 def test_update_download_merges_into_the_existing_library_manifest(tmp_path):

@@ -48,6 +48,9 @@ import {
   columnsOf,
   defaultLibraryQuery,
   densityOf,
+  exploreOf,
+  withExplore,
+  type ExplorePrefs,
   familiesOf,
   familyOf,
   HUB_PAGE_SORTS,
@@ -108,6 +111,7 @@ import type {
   WatchList,
   WatchRecord,
 } from './types'
+import { SourceBadge } from './components/SourceBadge'
 import { formatBytes, modelHref, relativeTime } from './utils'
 
 type ToastTone = 'success' | 'error'
@@ -214,6 +218,8 @@ function ModelsPage({
   const [library, setLibrary] = useState('')
   const [parameters, setParameters] = useState('')
   const [sort, setSort] = useState('trending')
+  const [source, setSource] = useState('')
+  const [health, setHealth] = useState<Health | null>(null)
   // "This page" sorts reorder the loaded batch client-side; the Hub
   // sorts order the whole index server-side. One is active at a time.
   const [pageSort, setPageSort] = useState<HubPageSort | ''>('')
@@ -236,24 +242,50 @@ function ModelsPage({
   // Explore data paints a beat after mount (search debounce, network), so
   // the saved offset is honored by restore's frame retries, not eagerly.
   useScrollMemory('models')
+  const enabledSources = useMemo(
+    () => (health?.sources ?? []).filter((profile) => profile.enabled),
+    [health],
+  )
+  const primarySource = health?.primary_source ?? 'huggingface'
+  const activeProfile = useMemo(
+    () => enabledSources.find((profile) => profile.id === source)
+      ?? enabledSources.find((profile) => profile.id === primarySource)
+      ?? enabledSources[0]
+      ?? null,
+    [enabledSources, source, primarySource],
+  )
+  const activeSource = activeProfile?.id ?? ''
+  const capabilities = activeProfile?.capabilities
+
   const openModel = useCallback(
-    (repoId: string) => navigate(modelHref(repoId)),
-    [navigate],
+    (repoId: string, modelSource?: string) =>
+      navigate(modelHref(repoId, modelSource ?? activeSource ?? undefined)),
+    [navigate, activeSource],
   )
   const openModelUpdates = useCallback(
-    (repoId: string) => navigate(`${modelHref(repoId)}?tab=updates`),
-    [navigate],
+    (repoId: string, modelSource?: string) =>
+      navigate(`${modelHref(repoId, modelSource ?? activeSource ?? undefined)}?tab=updates`),
+    [navigate, activeSource],
   )
 
   // The card action queues the full repository in place (main revision,
   // watch on); the download zone on the page stays the door for custom
   // selections.
-  async function queueCardDownload(repoId: string) {
+  async function queueCardDownload(repoId: string, modelSource?: string) {
     if (cardQueuing) return
     setCardQueuing(repoId)
     try {
-      await api.startDownload({ repo_id: repoId, mode: 'full', watch: true })
-      onToast(`${repoId} was queued (full repository).`)
+      const job = await api.startDownload({
+        repo_id: repoId,
+        mode: 'full',
+        watch: true,
+        source: modelSource ?? activeSource ?? undefined,
+      })
+      onToast(
+        job.sibling_notice
+          ? `${repoId} was queued (full repository). ${job.sibling_notice}`
+          : `${repoId} was queued (full repository).`,
+      )
       refreshDownloads()
     } catch (reason) {
       onToast(reason instanceof Error ? reason.message : 'Unable to queue the download', 'error')
@@ -267,7 +299,20 @@ function ModelsPage({
       .preferences()
       .then((payload) => setPreferences(payload.preferences))
       .catch(() => undefined)
+    api
+      .health()
+      .then((payload) => setHealth(payload))
+      .catch(() => undefined)
   }, [])
+
+  useEffect(() => {
+    const stored = exploreOf(preferences)
+    if (stored.source) setSource((current) => current || stored.source!)
+    if (stored.sort) setSort((current) => (current === 'trending' ? stored.sort! : current))
+    if (stored.task) setTask((current) => current || stored.task!)
+    if (stored.library) setLibrary((current) => current || stored.library!)
+    if (stored.parameters) setParameters((current) => current || stored.parameters!)
+  }, [preferences])
 
   async function changeDensity(next: Density) {
     const current = preferencesRef.current
@@ -316,9 +361,10 @@ function ModelsPage({
       sort,
       limit: '30',
     })
+    if (activeSource) params.set('source', activeSource)
     if (task) params.set('task', task)
     if (library) params.set('library', library)
-    if (parameters) params.set('parameters', parameters)
+    if (parameters && capabilities?.num_parameters_filter) params.set('parameters', parameters)
     setLoading(true)
     setError('')
     api
@@ -326,7 +372,47 @@ function ModelsPage({
       .then((payload) => setModels(payload.items))
       .catch((reason) => setError(reason.message))
       .finally(() => setLoading(false))
-  }, [library, parameters, search, sort, task])
+  }, [activeSource, capabilities?.num_parameters_filter, library, parameters, search, sort, task])
+
+  // A source without the selected sort drops back to a supported one.
+  useEffect(() => {
+    if (!capabilities) return
+    if (!capabilities.trending_sort && sort === 'trending') setSort('downloads')
+  }, [capabilities, sort])
+
+  function changeSource(next: string) {
+    if (next === activeSource) return
+    setSource(next)
+    setModels([])
+    persistExplore({ source: next })
+  }
+
+  function changeFilter(key: 'sort' | 'task' | 'library' | 'parameters', value: string) {
+    if (key === 'sort') setSort(value)
+    else if (key === 'task') setTask(value)
+    else if (key === 'library') setLibrary(value)
+    else setParameters(value)
+    persistExplore({ [key]: value })
+  }
+
+  async function persistExplore(patch: ExplorePrefs) {
+    const current = preferencesRef.current
+    const optimistic = withExplore(current, patch)
+    preferencesRef.current = optimistic
+    setPreferences(optimistic)
+    try {
+      const stored = await api.savePreferences(optimistic)
+      preferencesRef.current = stored.preferences
+      setPreferences(stored.preferences)
+    } catch (reason) {
+      preferencesRef.current = current
+      setPreferences(current)
+      onToast(
+        reason instanceof Error ? reason.message : 'Could not save the explore preference.',
+        'error',
+      )
+    }
+  }
 
   useEffect(() => {
     const timer = window.setTimeout(fetchModels, 350)
@@ -363,13 +449,15 @@ function ModelsPage({
 
   async function toggleSaved(model: HubModel) {
     setSaving(model.id)
+    const modelSource = model.source ?? activeSource ?? undefined
     try {
       if (model.saved) {
-        await api.unsaveModel(model.id)
+        await api.unsaveModel(model.id, modelSource)
         onToast(`${model.id} was removed from your saved library.`)
       } else {
         await api.saveModel({
           repo_id: model.id,
+          source: modelSource,
           metadata: {
             author: model.author,
             pipeline_tag: model.pipeline_tag,
@@ -413,6 +501,21 @@ function ModelsPage({
           </p>
         </div>
         <div className="heading-actions">
+          {enabledSources.length > 1 && (
+            <div className="source-switch" role="group" aria-label="Catalog source">
+              {enabledSources.map((profile) => (
+                <button
+                  key={profile.id}
+                  type="button"
+                  className={activeSource === profile.id ? 'on' : ''}
+                  aria-pressed={activeSource === profile.id}
+                  onClick={() => changeSource(profile.id)}
+                >
+                  {profile.display_name}
+                </button>
+              ))}
+            </div>
+          )}
           <label className="sort-control">
             <SlidersHorizontal size={15} />
             <select
@@ -423,13 +526,15 @@ function ModelsPage({
                   choosePageSort(value.slice(5))
                 } else {
                   setPageSort('')
-                  setSort(value)
+                  changeFilter('sort', value)
                 }
               }}
               aria-label="Sort models"
             >
-              <optgroup label="Hugging Face">
-                <option value="trending">Trending</option>
+              <optgroup label={activeProfile?.display_name ?? 'Upstream'}>
+                {(!capabilities || capabilities.trending_sort) && (
+                  <option value="trending">Trending</option>
+                )}
                 <option value="downloads">Most downloaded</option>
                 <option value="updated">Recently updated</option>
                 <option value="likes">Most liked</option>
@@ -499,19 +604,26 @@ function ModelsPage({
               <CircleX size={18} />
             </button>
           </div>
-          <FilterGroup title="Tasks" options={taskOptions} value={task} onChange={setTask} />
+          <FilterGroup
+            title="Tasks"
+            options={taskOptions}
+            value={task}
+            onChange={(value) => changeFilter('task', value)}
+          />
           <FilterGroup
             title="Libraries & formats"
             options={libraryOptions}
             value={library}
-            onChange={setLibrary}
+            onChange={(value) => changeFilter('library', value)}
           />
-          <FilterGroup
-            title="Parameters"
-            options={parameterOptions}
-            value={parameters}
-            onChange={setParameters}
-          />
+          {(!capabilities || capabilities.num_parameters_filter) && (
+            <FilterGroup
+              title="Parameters"
+              options={parameterOptions}
+              value={parameters}
+              onChange={(value) => changeFilter('parameters', value)}
+            />
+          )}
           {activeFilters > 0 && (
             <button
               className="clear-filters"
@@ -519,6 +631,7 @@ function ModelsPage({
                 setTask('')
                 setLibrary('')
                 setParameters('')
+                persistExplore({ task: '', library: '', parameters: '' })
               }}
             >
               Reset filters
@@ -531,7 +644,7 @@ function ModelsPage({
             <div className="page-error">
               <AlertCircle size={18} />
               <div>
-                <strong>Could not reach Hugging Face</strong>
+                <strong>{`Could not reach ${activeProfile?.display_name ?? 'the hub'}`}</strong>
                 <p>{error}</p>
               </div>
               <button onClick={fetchModels}>Retry</button>
@@ -560,7 +673,13 @@ function ModelsPage({
                 onSort={choosePageSort}
               />
               {displayedModels.map((model) => (
-                <HubModelRowFull key={model.id} model={model} onOpen={openModel} visible={visibleHubColumns} />
+                <HubModelRowFull
+                  key={model.id}
+                  model={model}
+                  onOpen={openModel}
+                  visible={visibleHubColumns}
+                  showSource={enabledSources.length > 1}
+                />
               ))}
               {!error && models.length === 0 && (
                 <div className="empty-state">
@@ -577,7 +696,12 @@ function ModelsPage({
                   key={model.id}
                   model={model}
                   onOpen={openModel}
-                  onDownload={() => (model.local ? openModelUpdates(model.id) : queueCardDownload(model.id))}
+                  showSource={enabledSources.length > 1}
+                  onDownload={() => (
+                    model.local
+                      ? openModelUpdates(model.id, model.source)
+                      : queueCardDownload(model.id, model.source)
+                  )}
                   onSave={toggleSaved}
                   saving={saving === model.id}
                   queuing={cardQueuing === model.id}
@@ -630,7 +754,7 @@ function LocalPage({ onToast, user }: { onToast: ToastHandler; user: User }) {
   const [error, setError] = useState('')
 
   const openModel = useCallback(
-    (repoId: string) => navigate(modelHref(repoId)),
+    (repoId: string, source?: string) => navigate(modelHref(repoId, source)),
     [navigate],
   )
 
@@ -1203,7 +1327,7 @@ function DownloadStatus({
       <div className="download-main">
         <div className="download-title">
           <div>
-            <h3>{open ? <button type="button" className="download-model-link" onClick={open}>{job.repo_id}</button> : job.repo_id}</h3>
+            <h3 className="download-title-line">{open ? <button type="button" className="download-model-link" onClick={open}>{job.repo_id}</button> : job.repo_id}<SourceBadge source={job.source} initials /></h3>
             <span>{modeLabel}, revision {job.revision}</span>
           </div>
           <div className="download-title-actions row-actions">
@@ -1588,7 +1712,7 @@ function DownloadsPage({
             <DownloadStatus
               key={job.id}
               job={job}
-              onOpen={() => navigate(modelHref(job.repo_id))}
+              onOpen={() => navigate(modelHref(job.repo_id, job.source))}
               onAction={rowAction}
               busyKey={busyKey}
             />
@@ -1773,6 +1897,7 @@ function SettingsPage({
   user: User
   onToast: ToastHandler
 }) {
+  const isAdmin = user.role === 'admin'
   const [health, setHealth] = useState<Health | null>(null)
   const [preferences, setPreferences] = useState<UserPreferences>({})
   const [active, setActive] = useState<string>('prefs')
@@ -1867,6 +1992,16 @@ function SettingsPage({
 
   return (
     <div className="settings-layout">
+      {isAdmin && health?.layout_migration_pending && (
+        <div className="migration-banner" role="alert">
+          <AlertCircle size={16} aria-hidden="true" />
+          <span>
+            Storage layout migration pending — the library still has the
+            pre-2.1.0 flat structure. See docs/sources.md for how to run the
+            migration against your deployment.
+          </span>
+        </div>
+      )}
       <nav className="settings-nav" aria-label="Settings sections">
         {SETTINGS_SECTIONS.filter((s) => !('adminOnly' in s && s.adminOnly) || user.role === 'admin').map((s) => (
           <a
@@ -2096,26 +2231,32 @@ function SettingsPage({
             <h2>Hub access</h2>
           </div>
           <div className="settings-rows">
-            <SettingRow
-              k="Endpoint"
-              v={health ? <code>{health.hf_endpoint}</code> : 'Reading…'}
-            />
-            <SettingRow
-              k="Token"
-              v={
-                health ? (
-                  health.hf_token_configured ? (
-                    <span className="state ok"><Check size={13} aria-hidden="true" />Configured</span>
-                  ) : (
-                    <span className="state bad">
-                      <AlertCircle size={13} aria-hidden="true" />Not configured
-                    </span>
-                  )
-                ) : (
-                  'Reading…'
-                )
-              }
-            />
+            {!health && <SettingRow k="Sources" v="Reading…" />}
+            {health && (health.sources ?? []).map((profile) => (
+              <SettingRow
+                key={profile.id}
+                k={(
+                  <>
+                    {profile.display_name}
+                    {profile.primary ? ' · primary' : ''}
+                    {!profile.enabled ? ' · disabled' : ''}
+                  </>
+                )}
+                v={
+                  <>
+                    <code>{profile.endpoint ?? 'auto-detect'}</code>
+                    {'  '}
+                    {profile.token_configured ? (
+                      <span className="state ok"><Check size={13} aria-hidden="true" />Token configured</span>
+                    ) : (
+                      <span className="state bad">
+                        <AlertCircle size={13} aria-hidden="true" />No token
+                      </span>
+                    )}
+                  </>
+                }
+              />
+            ))}
           </div>
         </div>
 

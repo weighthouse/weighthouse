@@ -40,7 +40,7 @@ def _make_manager(tmp_path, max_workers: int = 2, **details_overrides):
         )
 
         @staticmethod
-        def model_details(repo_id: str, revision: str):
+        def model_details(repo_id: str, revision: str, **kwargs):
             details = {
                 "sha": "sha-abc",
                 "gated": False,

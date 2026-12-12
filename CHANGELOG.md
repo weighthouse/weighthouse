@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.1.0] — 2026-12-11
+
+### Added
+
+- ModelScope as a first-class source alongside Hugging Face. Enable it with `ENABLE_MODELSCOPE=true` and `MODELSCOPE_API_TOKEN`; opt out of Hugging Face with `DISABLE_HUGGINGFACE=true`. Sources carry their own identity end to end — copies, notes, watches, saved entries, and update diffs are scoped per source — and the Explore page offers a source switcher whose controls adapt to the active source's capabilities. See docs/sources.md.
+- The library list can be filtered by source.
+- The model page links copies of the same repository stored from other sources, and the Explore download path notes when you've already downloaded the repository from another source.
+- Storage now nests repositories under their source (`models/huggingface/...`, `models/modelscope/...`, `models/user-upload/...`). Flat layouts keep working; the indexer reads both layouts.
+- A one-shot migration tool nests pre-existing flat model copies into the per-source layout (`python -m app.layout_migration`). Settings pane has a warning banner about the pre-2.1.0 layout for administrators that disappears once they've migrated. The migration tool supports a non-destructive ``--dry-run` option.
+
+### Changed
+
+- Source selection flows through downloads, watches, saved models, and the local-model API. Ambiguous repository names resolve to the requested copy via `?source=` and report the candidates when they do not.
+- Each source publishes capability flags in `/api/health`; the UI shows only the controls the selected source supports (i.e., for ModelScope: no trending sort, no parameter buckets).
+- Explore page filter & view preference state automatically saved
+
 ## [2.0.1] — 2026-11-01
 
 ### Fixed

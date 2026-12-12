@@ -113,7 +113,8 @@ def test_hub_service_proxies_only_the_requested_gguf_range(tmp_path: Path):
         hf_token="read-token",
     )
     service = HubService(settings)
-    service.range_client.close()
+    hf = service.adapter_for("huggingface")
+    hf.range_client.close()
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path.endswith("/acme/model/resolve/main/Q4/model.gguf")
@@ -126,7 +127,7 @@ def test_hub_service_proxies_only_the_requested_gguf_range(tmp_path: Path):
             headers={"Content-Range": "bytes 0-3/100"},
         )
 
-    service.range_client = httpx.Client(
+    hf.range_client = httpx.Client(
         transport=httpx.MockTransport(handler),
         follow_redirects=True,
     )
@@ -169,7 +170,7 @@ def test_postgresql_query_adapter_handles_positional_and_named_parameters():
 def test_indexer_discovers_manually_copied_model(tmp_path: Path):
     storage = tmp_path / "models"
     data = tmp_path / "data"
-    model = storage / "acme" / "tiny-model"
+    model = storage / "huggingface" / "acme" / "tiny-model"
     model.mkdir(parents=True)
     (model / "config.json").write_text(
         json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"]}),
@@ -187,7 +188,7 @@ def test_indexer_discovers_manually_copied_model(tmp_path: Path):
     assert result["count"] == 1
     indexed = database.get_local_model("acme/tiny-model")
     assert indexed is not None
-    assert indexed["relative_path"] == "acme/tiny-model"
+    assert indexed["relative_path"] == "huggingface/acme/tiny-model"
     assert indexed["config"]["model_type"] == "llama"
     assert indexed["managed"] is False
 
@@ -196,7 +197,7 @@ def test_indexer_captures_gguf_parameter_count(tmp_path: Path):
 
     storage = tmp_path / "models"
     data = tmp_path / "data"
-    gguf_dir = storage / "acme" / "counted-gguf"
+    gguf_dir = storage / "huggingface" / "acme" / "counted-gguf"
     gguf_dir.mkdir(parents=True)
     header = b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", 0) + struct.pack("<Q", 1)
     key = b"general.size"
@@ -204,7 +205,7 @@ def test_indexer_captures_gguf_parameter_count(tmp_path: Path):
     (gguf_dir / "model-Q4_K_M.gguf").write_bytes(header + kv)
     (gguf_dir / "README.md").write_text("# counted", encoding="utf-8")
 
-    plain_dir = storage / "acme" / "no-count"
+    plain_dir = storage / "huggingface" / "acme" / "no-count"
     plain_dir.mkdir(parents=True)
     (plain_dir / "config.json").write_text("{}", encoding="utf-8")
     (plain_dir / "model.safetensors").write_bytes(b"weights")
@@ -387,7 +388,7 @@ def test_completed_download_syncs_durable_storage_before_indexing(tmp_path: Path
 
     class Hub:
         @staticmethod
-        def model_details(repo_id: str, revision: str):
+        def model_details(repo_id: str, revision: str, **kwargs):
             return {
                 "total_bytes": 7,
                 "files": [{"path": "model.safetensors", "size": 7}],
@@ -405,7 +406,7 @@ def test_completed_download_syncs_durable_storage_before_indexing(tmp_path: Path
             super().__init__(configured_settings)
             self.synced: list[str] = []
 
-        def sync_repository(self, repo_id: str, root: Path):
+        def sync_repository(self, repo_id: str, root: Path, **kwargs):
             manifest = json.loads(
                 (root / MANIFEST_FILENAME).read_text(encoding="utf-8")
             )
@@ -645,10 +646,10 @@ def test_chunked_upload_is_confined_owned_and_indexed(tmp_path: Path):
     finalized = manager.finalize(repository["repo_id"], owner["id"])
     assert finalized["status"] == "ready"
     manifest = json.loads(
-        (storage / repository["repo_id"] / MANIFEST_FILENAME).read_text(encoding="utf-8")
+        (storage / "user-upload" / repository["repo_id"] / MANIFEST_FILENAME).read_text(encoding="utf-8")
     )
     assert manifest["file_count"] == 3
-    indexed_model = database.get_local_model(repository["repo_id"])
+    indexed_model = database.get_local_model(repository["repo_id"], source="user-upload")
     assert indexed_model is not None
     assert indexed_model["storage_backend"] == "s3"
     assert indexed_model["cached"] is True
@@ -694,7 +695,7 @@ def test_s3_storage_sync_discover_evict_and_restore(tmp_path: Path):
         s3_bucket="model-bucket",
         s3_prefix="library",
     )
-    root = storage / "acme" / "tiny"
+    root = storage / "huggingface" / "acme" / "tiny"
     root.mkdir(parents=True)
     (root / "config.json").write_text(
         json.dumps({"model_type": "llama", "architectures": ["TinyLM"]}),
@@ -808,7 +809,7 @@ def test_runtime_target_configuration_and_remote_path_mapping():
         )
 
 def test_ollama_import_requires_explicit_choice_for_multiple_ggufs(tmp_path: Path):
-    root = tmp_path / "models" / "acme" / "quantized"
+    root = tmp_path / "models" / "huggingface" / "acme" / "quantized"
     root.mkdir(parents=True)
     (root / "model-q4.gguf").write_bytes(b"q4")
     (root / "model-q8.gguf").write_bytes(b"q8")
@@ -834,7 +835,7 @@ def _wait_for_runtime_job(
 
 def test_runtime_manager_transfers_and_preloads_ollama_model(tmp_path: Path):
     storage = (tmp_path / "models").resolve()
-    root = storage / "acme" / "tiny-gguf"
+    root = storage / "huggingface" / "acme" / "tiny-gguf"
     root.mkdir(parents=True)
     (root / "tiny.gguf").write_bytes(b"tiny-gguf-weights")
     settings = Settings(
@@ -903,7 +904,7 @@ def test_runtime_manager_transfers_and_preloads_ollama_model(tmp_path: Path):
 
 def test_runtime_manager_maps_shared_model_path_for_vllm_agent(tmp_path: Path):
     storage = (tmp_path / "models").resolve()
-    root = storage / "acme" / "tiny"
+    root = storage / "huggingface" / "acme" / "tiny"
     root.mkdir(parents=True)
     (root / "config.json").write_text("{}", encoding="utf-8")
     (root / "model.safetensors").write_bytes(b"weights")
@@ -953,7 +954,7 @@ def test_runtime_manager_maps_shared_model_path_for_vllm_agent(tmp_path: Path):
     assert payloads == [
         {
             "repo_id": "acme/tiny",
-            "model_path": "/srv/nas/models/acme/tiny",
+            "model_path": "/srv/nas/models/huggingface/acme/tiny",
             "served_model_name": "tiny-chat",
         }
     ]

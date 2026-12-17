@@ -1,55 +1,58 @@
 # Download sources
 
-A *source* is an upstream catalog of model repositories. Hugging Face is the built-in default and doesn't needs to be configured. ModelScope can be enabled alongside it, or instead of it.
+A *source* is an upstream catalog of model repositories. Hugging Face is the built-in default and doesn't need to be configured. ModelScope can be enabled alongside it, or instead of it.
 
 ## Enabling ModelScope
 
-Set these in `.env` and restart:
+Set these in `.env` and run `docker compose up -d` to apply them.
 
 ```dotenv
 ENABLE_MODELSCOPE=true
 MODELSCOPE_API_TOKEN=ms_your_read_token
 ```
 
-A token that grants read scope is enough. Public repositories can be read anonymously, the token matters for repositories with access terms. Accept them on [modelscope.cn](https://modelscope.cn) while signed in, then store the token here; Weighthouse doesn't check for gated access before attempting a download, the hub does, same as when downloading from Hugging Face.
+Use a read token for gated models. Accept the model's terms on the source site first. The provider can still refuse a transfer. Other useful differences when switching between sources include the following.
 
-A few things worth knowing before you enable it:
+- ModelScope defaults to `master`. A request for `main` uses the source's default branch.
+- With no `MODELSCOPE_ENDPOINT`, the app probes `modelscope.cn` on first use and can fall back to `modelscope.ai`. Pin the endpoint to skip detection. Review [outbound destinations](network.md#what-leaves-the-server) for restricted networks.
+- A ModelScope token can't be confirmed through a public identity lookup. Check the credential and the model's terms if the provider returns 401 or 403.
+- The Models page adapts to the active provider. ModelScope doesn't offer trending sort or parameter-count buckets.
 
-- **Default branch.** ModelScope's default branch is `master`, not `main`. Pin a revision in the download payload to choose something else; a `main` entry is understood as the source's default branch.
-- **Endpoints.** With no `MODELSCOPE_ENDPOINT` set, the app probes `modelscope.cn` once and falls back to `modelscope.ai`. Pin `MODELSCOPE_ENDPOINT=https://modelscope.cn` to skip the probe.
-- **Token scope.** The token travels only to the ModelScope hub as a Bearer token with an `m_session_id` cookie, which mirrors how `modelscope-hub` authenticates. Redirects to the download CDN are followed anonymously—the token is stripped on any cross-host hop rather than forwarded.
-- **No whoami.** ModelScope doesn't have a public endpoint that identifies an API token, so Weighthouse can't tell you whether or not your token is valid until a download fails. A `401` or `403` at queue time means the token is incorrect, or the repository's terms have not been accepted.
-- **Feature parity.** ModelScope doesn't have either "trending" sort or parameter-count buckets in the ranking API; the Explore page hides those controls when ModelScope is the selected source. Sorting by downloads, likes, or recency works, as do the task and library filters.
+For ModelScope only, set `ENABLE_MODELSCOPE=true` and `DISABLE_HUGGINGFACE=true` with `SOURCES_JSON` unset.
 
-`DISABLE_HUGGINGFACE=true` turns Weighthouse into a ModelScope-only deployment (HF stays available through `SOURCES_JSON` if you want it on a different endpoint). If you disable everything, the service will refuse to boot.
+## Running without an upstream (the closed library)
+
+You can start Weighthouse with every upstream model source disabled. For the built-in sources, use these settings in `.env`.
+
+```dotenv
+DISABLE_HUGGINGFACE=true
+ENABLE_MODELSCOPE=false
+SOURCES_JSON=
+```
+
+A nonempty `SOURCES_JSON` replaces the built-ins. If you keep a custom registry, set `"enabled": false` on **every** entry instead. Check for shell overrides as well.
+
+Run `docker compose up -d`. In `GET /api/health`, confirm `primary_source` is `null` and every entry in `sources` has `enabled: false`. You can still browse and verify stored copies. Upstream searches, update checks, and new upstream downloads are unavailable. To serve stored models to other clients, enable [Weighthouse Hub](hub.md) separately.
+
+This controls the application's model sources. Enforce a network air gap at the network boundary, accounting for any external storage and other services your installation uses.
 
 ## Configuration details
 
-Sources are configured in two layers, the first layer wins any conflicts:
+With the built-in registry, `HF_ENDPOINT` defaults to `https://huggingface.co` and `HF_TOKEN` supplies the credential. ModelScope uses `MODELSCOPE_ENDPOINT` and `MODELSCOPE_API_TOKEN` (`MODELSCOPE_TOKEN` is an alias).
 
-1. `SOURCES_JSON` — a full replacement for the built-in registry, for custom endpoints and mirrors.
-2. Environment variables for the built-ins.
-
-Built-in profiles:
-
-| Profile | Enabled | Notes |
-|---|---|---|
-| `huggingface` | Always, unless `DISABLE_HUGGINGFACE=true` | Endpoint from `HF_ENDPOINT`; token from `HF_TOKEN` |
-| `modelscope` | Only with `ENABLE_MODELSCOPE=true` | Endpoint from `MODELSCOPE_ENDPOINT` (probed lazily when unset); token from `MODELSCOPE_API_TOKEN` (alias `MODELSCOPE_TOKEN`) |
-
-`SOURCES_JSON` takes an array. Tokens are never taken inline — entries name the variable that holds the token:
+A nonempty `SOURCES_JSON` replaces the registry. For example, to use an internal HF-compatible catalog alongside ModelScope, set the following in `.env`.
 
 ```dotenv
-SOURCES_JSON=[{"id":"modelscope","provider":"modelscope","display_name":"ModelScope","endpoint":"https://modelscope.cn","token_env":"MS_TOKEN","enabled":true},{"id":"huggingface","provider":"huggingface","display_name":"Hugging Face","enabled":true,"primary":true}]
+SOURCES_JSON='[{"id":"lab","provider":"huggingface","display_name":"Lab","endpoint":"https://hub.example.com","token_env":"LAB_TOKEN","primary":true},{"id":"modelscope","provider":"modelscope","token_env":"MODELSCOPE_API_TOKEN"}]'
 ```
 
-Fields: `id` (lowercase slug, also used in the storage path), `provider` (`huggingface` or `modelscope` — selects the wire protocol), `display_name`, `endpoint` (optional), `token_env` (optional), `enabled` (default `true`), `primary` (defaults to Hugging Face, else the first enabled source). An unknown id, an inline token, or a `provider` other than `huggingface`/`modelscope` fails the boot with a precise message.
+`id` is the stable name used in storage and API requests. `provider` selects the protocol. Each enabled entry uses its own endpoint and credential. Set `primary` explicitly when the default matters. You can disable an entry with `"enabled":false`.
+
+Give `token_env` the **name** of a variable. Store the secret separately. For a custom name such as `LAB_TOKEN`, add `LAB_TOKEN: "${LAB_TOKEN:-}"` to the service's `environment` mapping in Compose as well as setting its value in `.env`. Check the destination before assigning a credential. For another Weighthouse instance use a [Weighthouse consumer key](hub.md#turn-it-on) issued there.
 
 ## Per-source identity
 
-A copy is identified by `(source, repository)`. Notes, watches, saved entries, and update diffs attach to the copy, not to the repository name—the same `Qwen/Qwen4-35B-A3B` from Hugging Face and ModelScope are two independent entries with independent histories.
-
-The Explore page carries a source switcher when more than one source is enabled. Cards and tables show a source badge; model page links pin `?source=<id>`. Downloading a repository you already store from another source still works (you get an extra copy), and the queue response says so ("Already stored from huggingface."). The model page links the sibling copy.
+Weighthouse identifies a copy by `source` and `repo_id`. The same `acme/tiny` from Hugging Face and ModelScope has two independent library entries. Notes, watches, saved items, and update diffs follow the selected source. Use the source badge on the Models page or pass `source` to [MCP tools](agent-api.md). When several visible copies match, the served [Weighthouse Hub](hub.md) doesn't yet have a source selector and can return 409.
 
 ## Storage layout
 
@@ -65,28 +68,8 @@ models/
     your-username/your-repository/
 ```
 
-An installation with the pre-2.1.0 flat tree continues to work as expected—the indexer reads both shapes. To move from the old flat layout to the new source-nested layout, stop the service and run the migration tool:
-
-For a Docker deployment, the migration runs inside a one-off container while the service is stopped:
-
-```sh
-docker compose stop weighthouse
-docker compose run --rm weighthouse python -m app.layout_migration --dry-run
-docker compose run --rm weighthouse python -m app.layout_migration --apply
-docker compose start weighthouse
-```
-
-`compose run` uses the same image, volumes, environment, and service user as the running app, so file ownership is preserved. The one-off prints every planned move first; `--apply` then performs them, writing a journal at `data/layout-migration.jsonl`. Add `--hash-verify` to checksum every moved file (slow; use it for peace of mind).
-
-From a source checkout with the service stopped, run the same tool from the repository root:
-
-```sh
-PYTHONPATH=backend python -m app.layout_migration --dry-run
-PYTHONPATH=backend python -m app.layout_migration --apply
-```
-
-The tool holds a lock, refuses to run while downloads are active, verifies each copy before removing the original, and reconciles an interrupted run from its journal on the next invocation. Settings shows admins a migration banner while flat copies remain; the banner disappears when the indexer no longer finds them.
+Existing flat directories still work. There's no need to move a model to get updates. See [optional folder reorganization](upgrading.md#optional-folder-reorganization) for a preview and the one-time move procedure.
 
 ## Disabling a source later
 
-Copies stored from a disabled source stay in the library, still annotated with their badge. Watches on that source silently stop being checked (the checker skips them rather than alarming you), update diffs refuse politely with a `409` and an explanation, and queued downloads from that source fail at the door. Notes, saved entries, and history remain intact. Re-enable the source to resume exactly where you left off — nothing is deleted or rewritten.
+The library keeps its copies, notes, saved items, and history. Watch list items for that source stop polling. Update checks return 409 and new upstream transfers need an enabled source. Restore the source ID to resume checking it.

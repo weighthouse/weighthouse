@@ -184,3 +184,21 @@ def test_card_route_404s_for_invisible_models(
     with pytest.raises(HTTPException) as caught:
         asyncio.run(main_module.local_model_card("ghost/nothing", {"id": "keeper"}))
     assert caught.value.status_code == 404
+
+
+def test_card_cache_miss_uses_the_stored_source(database, monkeypatch):
+    import asyncio
+    from unittest.mock import Mock
+    from app import main
+
+    monkeypatch.setattr(main, "database", database)
+    _upsert_copy(database, "acme/rocket", "ms-sha")
+    with database.connect() as connection:
+        connection.execute("UPDATE local_models SET source = 'modelscope'")
+    read = Mock(return_value="ModelScope card")
+    monkeypatch.setattr(main.hub, "read_model_card", read)
+    for _ in range(2):
+        result = asyncio.run(main.local_model_card("acme/rocket", {"id": "keeper"}, "modelscope"))
+        assert result["card"] == "ModelScope card"
+    read.assert_called_once_with("acme/rocket", "ms-sha", source="modelscope")
+    assert database.get_card_snapshot("acme/rocket", "ms-sha", source="huggingface") is None

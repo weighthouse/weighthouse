@@ -10,7 +10,6 @@ from app.planning import (
     UNSAFE_PATTERNS,
     DownloadPlan,
     PlanError,
-    Selection,
     SelectionError,
     plan_download,
     plan_from_payload,

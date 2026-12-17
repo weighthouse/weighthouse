@@ -10,11 +10,10 @@ from typing import Any, Iterable
 from urllib.parse import urlsplit, urlunsplit
 
 from .config import Settings, repository_path, validate_repo_id
-from .sources import SOURCE_HUGGINGFACE, SOURCE_ID_PATTERN
+from .sources import SOURCE_HUGGINGFACE, SOURCE_ID_PATTERN, validate_source_id
 from .indexer import UNSAFE_EXTENSIONS
 from .library_files import LEGACY_PART_SUFFIXES, PART_SUFFIX
 from .manifests import (
-    LEGACY_MANIFEST_FILENAME,
     MANIFEST_FILENAMES,
     MANIFEST_FILENAME,
     read_manifest,
@@ -83,17 +82,17 @@ class FilesystemModelStorage:
     ) -> str | None:
         return None
 
-    def delete_repository(self, repo_id: str) -> None:
+    def delete_repository(self, repo_id: str, *, source: str = SOURCE_HUGGINGFACE) -> None:
         return None
 
     def discover_repositories(self) -> list[dict[str, Any]]:
         return []
 
-    def repository_manifest(self, repo_id: str) -> dict[str, Any] | None:
+    def repository_manifest(self, repo_id: str, *, source: str = SOURCE_HUGGINGFACE) -> dict[str, Any] | None:
         return None
 
     def list_repository_files(
-        self, repo_id: str, limit: int = 500
+        self, repo_id: str, limit: int = 500, *, source: str = SOURCE_HUGGINGFACE
     ) -> dict[str, Any] | None:
         return None
 
@@ -176,14 +175,17 @@ class S3ModelStorage(FilesystemModelStorage):
         parts = [part for part in (self.prefix, value.strip("/")) if part]
         return "/".join(parts)
 
-    def _repo_prefix(self, repo_id: str) -> str:
-        return f"{self._prefix(validate_repo_id(repo_id))}/"
+    def _repo_prefix(self, repo_id: str, source: str) -> str:
+        # A dot cannot start an owner name. Even a flat repo called
+        # huggingface/acme can never contain a new copy's prefix.
+        path = f".sources/{validate_source_id(source)}/{validate_repo_id(repo_id)}"
+        return self._prefix(path) + "/"
 
-    def _manifest_key(self, repo_id: str) -> str:
-        return f"{self._repo_prefix(repo_id)}{MANIFEST_FILENAME}"
+    def _legacy_prefix(self, repo_id: str) -> str:
+        return self._prefix(validate_repo_id(repo_id)) + "/"
 
-    def remote_uri(self, repo_id: str) -> str:
-        return f"s3://{self.bucket}/{self._prefix(validate_repo_id(repo_id))}"
+    def remote_uri(self, repo_id: str, *, source: str = SOURCE_HUGGINGFACE) -> str:
+        return f"s3://{self.bucket}/{self._repo_prefix(repo_id, source).rstrip('/')}"
 
     def _objects(self, prefix: str) -> Iterable[dict[str, Any]]:
         paginator = self.client.get_paginator("list_objects_v2")
@@ -276,8 +278,9 @@ class S3ModelStorage(FilesystemModelStorage):
         manifest = read_manifest(root)
         if not manifest or manifest.get("status") != "complete":
             raise ValueError("A complete repository manifest is required for S3 sync.")
-        if manifest.get("repo_id") != validated:
-            raise ValueError("Only complete repositories can be synced to S3.")
+        if manifest.get("repo_id") != validated or self._manifest_source(manifest) != source:
+            raise ValueError("Repository manifest does not match the requested source and ID.")
+        manifest["source"] = source
 
         config_path = root / "config.json"
         try:
@@ -287,7 +290,7 @@ class S3ModelStorage(FilesystemModelStorage):
         except (OSError, json.JSONDecodeError):
             config = {}
         manifest["storage_backend"] = "s3"
-        manifest["remote_uri"] = self.remote_uri(validated)
+        manifest["remote_uri"] = self.remote_uri(validated, source=source)
         manifest["config"] = {
             "architectures": config.get("architectures"),
             "model_type": config.get("model_type"),
@@ -299,9 +302,9 @@ class S3ModelStorage(FilesystemModelStorage):
         manifest_path = write_manifest(root, manifest)
 
         with self._lock:
-            repo_prefix = self._repo_prefix(validated)
-            manifest_key = self._manifest_key(validated)
-            self._delete_keys([manifest_key])
+            repo_prefix = self._repo_prefix(validated, source)
+            manifest_key = repo_prefix + MANIFEST_FILENAME
+            self._delete_keys(repo_prefix + name for name in MANIFEST_FILENAMES)
             local_files = self._local_files(root)
             intended_keys = {f"{repo_prefix}{relative}" for _, relative in local_files}
             for path, relative in local_files:
@@ -321,63 +324,93 @@ class S3ModelStorage(FilesystemModelStorage):
                 manifest_key,
                 **self._upload_options(),
             )
-        return self.remote_uri(validated)
+        return self.remote_uri(validated, source=source)
 
-    def delete_repository(self, repo_id: str) -> None:
-        with self._lock:
-            keys = [item["Key"] for item in self._objects(self._repo_prefix(repo_id))]
-            self._delete_keys(keys)
-
-    def repository_manifest(self, repo_id: str) -> dict[str, Any] | None:
-        # Buckets written by the upstream project keep the legacy manifest
-        # object name; accept it for reading until the repository is synced.
-        legacy_key = (
-            f"{self._repo_prefix(repo_id)}{LEGACY_MANIFEST_FILENAME}"
-        )
-        for key in (self._manifest_key(repo_id), legacy_key):
-            try:
-                response = self.client.get_object(
-                    Bucket=self.bucket,
-                    Key=key,
-                )
-                body = response["Body"]
-                payload = body.read()
-                close = getattr(body, "close", None)
-                if close:
-                    close()
-                manifest = json.loads(payload.decode("utf-8"))
-                if isinstance(manifest, dict):
-                    return manifest
-            except Exception:
-                continue
+    @staticmethod
+    def _manifest_source(manifest: dict[str, Any]) -> str | None:
+        # Before multi-source support, downloads had no source field.
+        source = manifest.get("source", SOURCE_HUGGINGFACE)
+        if isinstance(source, str) and SOURCE_ID_PATTERN.fullmatch(source):
+            return source
         return None
+
+    def _read_manifest(self, prefix: str) -> dict[str, Any] | None:
+        for name in MANIFEST_FILENAMES:
+            try:
+                response = self.client.get_object(Bucket=self.bucket, Key=prefix + name)
+            except Exception as error:
+                # A permissions or network failure must never redirect a read
+                # to an older flat copy.
+                code = getattr(error, "response", {}).get("Error", {}).get("Code")
+                if isinstance(error, KeyError) or code in {"NoSuchKey", "404", "NotFound"}:
+                    continue
+                raise
+            with response["Body"] as body:
+                try:
+                    manifest = json.loads(body.read())
+                except ValueError:
+                    return {}
+            return manifest if isinstance(manifest, dict) else {}
+        return None
+
+    def _resolve(self, repo_id: str, source: str) -> tuple[str, dict[str, Any]] | None:
+        for prefix in (self._repo_prefix(repo_id, source), self._legacy_prefix(repo_id)):
+            manifest = self._read_manifest(prefix)
+            if manifest is None:
+                continue
+            if manifest.get("repo_id") != repo_id or self._manifest_source(manifest) != source:
+                return None
+            return prefix, manifest
+        return None
+
+    def delete_repository(self, repo_id: str, *, source: str = SOURCE_HUGGINGFACE) -> None:
+        with self._lock:
+            # Delete a matching flat predecessor first so it cannot reappear
+            # on the next scan. An unowned legacy prefix is never swept.
+            legacy = self._legacy_prefix(repo_id)
+            prefix = self._repo_prefix(repo_id, source)
+            old = self._read_manifest(legacy)
+            if old and old.get("repo_id") == repo_id and self._manifest_source(old) == source:
+                self._delete_keys([item["Key"] for item in self._objects(legacy)])
+            self._delete_keys([item["Key"] for item in self._objects(prefix)])
+
+    def repository_manifest(
+        self, repo_id: str, *, source: str = SOURCE_HUGGINGFACE
+    ) -> dict[str, Any] | None:
+        resolved = self._resolve(repo_id, source)
+        return resolved[1] if resolved else None
 
     def discover_repositories(self) -> list[dict[str, Any]]:
         root_prefix = f"{self._prefix()}/" if self._prefix() else ""
         records: list[dict[str, Any]] = []
+        candidates = {}
         for item in self._objects(root_prefix):
             key = item.get("Key") or ""
-            if not key.endswith(tuple(f"/{name}" for name in MANIFEST_FILENAMES)):
+            if key.endswith(tuple(f"/{name}" for name in MANIFEST_FILENAMES)):
+                candidates[key.rsplit("/", 1)[0] + "/"] = item
+
+        for prefix, item in candidates.items():
+            parts = prefix[len(root_prefix):-1].split("/")
+            if len(parts) == 4 and parts[0] == ".sources":
+                path_source = parts[1]
+            elif len(parts) == 2:
+                path_source = None
+            else:
                 continue
-            relative_key = key[len(root_prefix) :] if root_prefix else key
-            parts = PurePosixPath(relative_key).parts
-            if len(parts) != 3 or parts[-1] not in MANIFEST_FILENAMES:
-                continue
-            repo_id = f"{parts[0]}/{parts[1]}"
+            repo_id = "/".join(parts[-2:])
             try:
                 validate_repo_id(repo_id)
             except ValueError:
                 continue
-            manifest = self.repository_manifest(repo_id)
-            if (
-                not manifest
-                or manifest.get("status") != "complete"
-                or manifest.get("repo_id") != repo_id
-            ):
+            manifest = self._read_manifest(prefix) or {}
+            source = self._manifest_source(manifest)
+            if not source or (path_source is not None and path_source != source):
                 continue
-            source = str(manifest.get("source") or "").strip()
-            if not SOURCE_ID_PATTERN.fullmatch(source):
-                source = SOURCE_HUGGINGFACE
+            if manifest.get("repo_id") != repo_id or manifest.get("status") != "complete":
+                continue
+            # Match _resolve even if the new manifest is unreadable.
+            if path_source is None and self._repo_prefix(repo_id, source) in candidates:
+                continue
             cache_root = repository_path(repo_id, self.settings.model_storage, source=source)
             cached = read_manifest(cache_root).get("status") == "complete"
             records.append(
@@ -395,26 +428,29 @@ class S3ModelStorage(FilesystemModelStorage):
                     "downloaded_at": manifest.get("downloaded_at"),
                     "revision": manifest.get("revision"),
                     "sha": manifest.get("sha"),
+                    "partial_update": manifest.get("partial_update", False),
                     "pipeline_tag": manifest.get("pipeline_tag"),
                     "library_name": manifest.get("library_name"),
                     "license": manifest.get("license"),
                     "tags": manifest.get("tags") or [],
                     "config": manifest.get("config") or {},
                     "source_url": manifest.get("source_url"),
-                    "source": manifest.get("source"),
                     "owner_id": manifest.get("owner_id"),
                     "managed": True,
                     "storage_backend": "s3",
                     "cached": cached,
-                    "remote_uri": self.remote_uri(repo_id),
+                    "remote_uri": f"s3://{self.bucket}/{prefix.rstrip('/')}",
                 }
             )
         return records
 
     def list_repository_files(
-        self, repo_id: str, limit: int = 500
+        self, repo_id: str, limit: int = 500, *, source: str = SOURCE_HUGGINGFACE
     ) -> dict[str, Any] | None:
-        prefix = self._repo_prefix(repo_id)
+        resolved = self._resolve(repo_id, source)
+        if not resolved or resolved[1].get("status") != "complete":
+            return None
+        prefix, _ = resolved
         files: list[dict[str, Any]] = []
         unsafe_count = 0
         for item in self._objects(prefix):
@@ -448,15 +484,15 @@ class S3ModelStorage(FilesystemModelStorage):
         self, repo_id: str, *, source: str = SOURCE_HUGGINGFACE
     ) -> Path:
         validated = validate_repo_id(repo_id)
-        manifest = self.repository_manifest(validated)
-        if not manifest or manifest.get("status") != "complete":
-            raise FileNotFoundError("A complete S3 copy of this repository was not found.")
-        prefix = self._repo_prefix(validated)
-        objects = list(self._objects(prefix))
-        if not objects:
-            raise FileNotFoundError("The S3 repository is empty.")
-        root = repository_path(validated, self.settings.model_storage, source=source)
         with self._lock:
+            resolved = self._resolve(validated, source)
+            if not resolved or resolved[1].get("status") != "complete":
+                raise FileNotFoundError("A complete S3 copy of this repository was not found.")
+            prefix, _ = resolved
+            objects = list(self._objects(prefix))
+            if not objects:
+                raise FileNotFoundError("The S3 repository is empty.")
+            root = repository_path(validated, self.settings.model_storage, source=source)
             root.mkdir(parents=True, exist_ok=True)
             ordered = sorted(
                 objects,
@@ -494,7 +530,7 @@ class S3ModelStorage(FilesystemModelStorage):
         self, repo_id: str, *, source: str = SOURCE_HUGGINGFACE
     ) -> None:
         with self._lock:
-            manifest = self.repository_manifest(repo_id)
+            manifest = self.repository_manifest(repo_id, source=source)
             if not manifest or manifest.get("status") != "complete":
                 raise ValueError("The local cache cannot be removed until S3 has a complete copy.")
             root = repository_path(repo_id, self.settings.model_storage, source=source)

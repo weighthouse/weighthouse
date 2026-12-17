@@ -200,6 +200,7 @@ class LocalModelIndexer:
             "downloaded_at": manifest.get("downloaded_at"),
             "revision": manifest.get("revision"),
             "sha": manifest.get("sha"),
+            "partial_update": manifest.get("partial_update", False),
             "pipeline_tag": manifest.get("pipeline_tag") or config.get("model_type"),
             "library_name": manifest.get("library_name"),
             "license": manifest.get("license"),
@@ -234,6 +235,7 @@ class LocalModelIndexer:
             "downloaded_at": model.get("downloaded_at"),
             "revision": model.get("revision"),
             "sha": model.get("sha"),
+            "partial_update": model.get("partial_update", False),
             "pipeline_tag": model.get("pipeline_tag"),
             "library_name": model.get("library_name"),
             "license": model.get("license"),
@@ -289,6 +291,18 @@ class LocalModelIndexer:
             return candidate.resolve().relative_to(storage).as_posix()
         except ValueError:
             return candidate.resolve().name
+
+    def tracked_directory(self, model: dict[str, Any]) -> Path:
+        """Resolve an existing write target without falling back to another location."""
+        location = model.get("location") or "primary"
+        root = dict(self._roots()).get(location)
+        if root is None:
+            raise ValueError(f"Storage location '{location}' is no longer configured.")
+        root = root.resolve()
+        target = (root / model["relative_path"]).resolve()
+        if root not in target.parents or not target.is_dir():
+            raise ValueError("The tracked copy is unavailable at its declared location.")
+        return target
 
     def _owning_location_for_model(self, model: dict[str, Any]) -> tuple[str, Path]:
         """Resolve the declared root a stored record points at.

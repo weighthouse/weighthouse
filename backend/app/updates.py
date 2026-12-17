@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import glob
 from datetime import datetime, timezone
-from fnmatch import fnmatch
 from typing import Any
 
 from .planning import Selection, is_metadata_file, selection_covers
@@ -309,6 +308,7 @@ def merge_update_manifest(
     written_at: str,
     disk_file_count: int,
     disk_total_bytes: int,
+    pending_paths: list[str] | None = None,
 ) -> dict[str, Any]:
     """Fold a completed update plan into the copy's existing manifest.
 
@@ -337,16 +337,25 @@ def merge_update_manifest(
     files = sorted(merged.values(), key=lambda item: (-int(item.get("size") or 0), str(item.get("path") or "")))
     selected_bytes = sum(int(item.get("size") or 0) for item in files)
     transfer_bytes = int(plan_selection.get("transfer_bytes") or 0)
+    # The transfer completed, but the whole selection may still span
+    # revisions. Preserve the last real pin across successive partial jobs.
+    previous_sha = existing.get("sha")
+    if existing.get("partial_update") and isinstance(existing.get("update"), dict):
+        previous_sha = existing["update"].get("from_sha")
+    target_sha = plan_payload.get("resolved_sha")
+    pin = None if pending_paths else target_sha
     document = dict(existing)
     document.update(
         {
             "status": "complete",
-            "revision": plan_payload.get("requested_revision") or existing.get("revision"),
-            "sha": plan_payload.get("resolved_sha") or existing.get("sha"),
+            "partial_update": bool(pending_paths),
+            "revision": None if pending_paths else plan_payload.get("requested_revision"),
+            "sha": pin,
+            "resolved_sha": pin,
             "downloaded_at": written_at,
             "total_bytes": disk_total_bytes,
             "file_count": disk_file_count,
-            "requested_revision": plan_payload.get("requested_revision") or existing.get("requested_revision"),
+            "requested_revision": None if pending_paths else plan_payload.get("requested_revision"),
             "selection": {
                 "files": files,
                 "file_count": len(files),
@@ -362,8 +371,9 @@ def merge_update_manifest(
             },
             "update": {
                 "applied_at": written_at,
-                "from_sha": existing.get("sha"),
-                "to_sha": plan_payload.get("resolved_sha"),
+                "from_sha": previous_sha,
+                "to_sha": target_sha,
+                "pending_paths": pending_paths or [],
                 "mode": "tracked-update",
                 "app_version": writer_version,
                 "transfer_bytes": transfer_bytes,

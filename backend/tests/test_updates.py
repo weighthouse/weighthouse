@@ -372,7 +372,10 @@ def _update_manager(tmp_path, files, sha="sha-new"):
     return manager, await_terminal, settings.model_storage / "huggingface" / "acme" / "tiny", stub_dry_run
 
 
-def test_update_download_merges_into_the_existing_library_manifest(tmp_path):
+@pytest.mark.parametrize("layout", ["nested", "flat", "moved"])
+def test_update_download_merges_into_the_existing_library_manifest(tmp_path, layout):
+    from app.locations import StorageLocation
+
     manager, await_terminal, target, stub_dry_run = _update_manager(
         tmp_path,
         [
@@ -381,9 +384,18 @@ def test_update_download_merges_into_the_existing_library_manifest(tmp_path):
         ],
     )
     stub_dry_run(["model.safetensors"])
+    primary = manager.settings.model_storage
+    cold = tmp_path / "cold"
+    manager.indexer.set_locations([StorageLocation("primary", primary), StorageLocation("cold", cold)])
+    canonical = target
+    if layout == "flat":
+        target = primary / "acme/tiny"
+    if layout == "moved":
+        target = cold / "huggingface/acme/tiny"
     target.mkdir(parents=True)
     write_manifest(target, _manifest())
     (target / "tokenizer.model").write_bytes(b"tokenizer")
+    manager.indexer.index_path(target)
 
     def snapshot(download_id, download, target, cancel_event):
         (target / "model.safetensors").write_bytes(b"new weights")
@@ -399,7 +411,14 @@ def test_update_download_merges_into_the_existing_library_manifest(tmp_path):
     )
     finished = await_terminal(job["id"])
 
-    assert finished["status"] == "complete"
+    assert finished["status"] == "complete", finished.get("error")
+    assert Path(job["target_path"]) == target
+    if layout != "nested":
+        assert not canonical.exists()
+    manager.indexer.scan()
+    indexed = manager.database.get_local_model("acme/tiny", source="huggingface")
+    assert manager.indexer.tracked_directory(indexed) == target
+    assert indexed["sha"] == "sha-new"
     manifest = read_manifest(target)
     assert manifest["status"] == "complete"
     assert manifest["sha"] == "sha-new"
@@ -424,6 +443,7 @@ def test_failed_update_download_leaves_the_library_manifest_intact(tmp_path):
     target.mkdir(parents=True)
     seeded = _manifest()
     write_manifest(target, seeded)
+    manager.indexer.index_path(target)
 
     def boom(download_id, download, target, cancel_event):
         raise RuntimeError("Connection error: unreachable")
@@ -459,3 +479,30 @@ def test_cancel_preserves_a_complete_manifest(tmp_path):
     assert DownloadManager._should_write_cancelled_manifest(partial) is True
     assert DownloadManager._should_write_cancelled_manifest(empty) is True
     assert DownloadManager._should_write_cancelled_manifest(complete) is False
+
+
+def test_update_loses_declared_location_before_dispatch(tmp_path, monkeypatch):
+    from app.locations import StorageLocation
+
+    manager, wait, canonical, dry = _update_manager(
+        tmp_path, [{"path": "model.safetensors", "size": 110, "blob_id": "new"}],
+    )
+    primary = StorageLocation("primary", manager.settings.model_storage)
+    cold = StorageLocation("cold", tmp_path / "cold")
+    manager.indexer.set_locations([primary, cold])
+    target = cold.root / "huggingface/acme/tiny"
+    target.mkdir(parents=True)
+    write_manifest(target, _manifest())
+    manager.indexer.index_path(target)
+    dry(["model.safetensors"])
+    with monkeypatch.context() as paused:
+        paused.setattr(manager, "_dispatch", lambda: None)
+        job = manager.queue("acme/tiny", "sha-new", "custom",
+                            custom_include=["model.safetensors"], update_merge=True)
+    manager.indexer.set_locations([primary])
+    manager._dispatch()
+    finished = wait(job["id"])
+    assert finished["status"] == "failed"
+    assert "no longer configured" in finished["error"]
+    assert not canonical.exists()
+    assert read_manifest(target) == _manifest()

@@ -17,8 +17,6 @@ import {
   HardDrive,
   LoaderCircle,
   RefreshCw,
-  Rocket,
-  Server,
   ShieldCheck,
   Trash2,
 } from 'lucide-react'
@@ -32,8 +30,6 @@ import {
 import type {
   LocalCardSnapshot,
   LocalModelDetails,
-  RuntimeJob,
-  RuntimeTarget,
   StorageLocationInfo,
   VerifyReport,
 } from '../types'
@@ -42,7 +38,6 @@ import {
   applyableUpdateRows,
   reportOnlyUpdateRows,
   transferBytesOf,
-  updateSummaryLine,
   type UpdateDiff,
 } from '../updateDiff.ts'
 import { copyDeletionConfirmed, deletableRows, freedBytesOf, type DeletionPlan } from '../deletion.ts'
@@ -53,8 +48,7 @@ import { formatBytes } from '../utils'
 // per-file display filtering. The model page keeps the actions in its
 // console column: LibrarySurface renders the reading panels of a copy
 // (card, files, updates) beside that column, and LibraryConsole renders
-// the actions themselves (verify, move, delete, cache, and runtime
-// dispatch; the watch toggle is drawn by the page itself).
+// the actions themselves (verify, move, delete, cache).
 
 function childText(children: ReactNode): string {
   return Children.toArray(children)
@@ -235,7 +229,7 @@ export function LibrarySurface({
     return () => {
       ignore = true
     }
-  }, [repoId])
+  }, [repoId, source])
 
   async function checkForUpdates() {
     setUpdatePhase('checking')
@@ -331,8 +325,9 @@ export function LibrarySurface({
             <p className="card-note">The card for this revision could not be read right now.</p>
           ) : (
             <p className="card-note">
-              This copy has no upstream revision pinned (a local upload), so there is no card
-              to show.
+              {details.model.partial_update
+                ? 'Finish updating this copy to see the card for its pinned revision.'
+                : 'This copy has no pinned upstream revision, so there is no card to show.'}
             </p>
           )}
         </section>
@@ -347,7 +342,7 @@ export function LibrarySurface({
                 <div>
                   <h2>Update diff</h2>
                   <p className="meta-line">
-                    {diff.local.sha ? diff.local.sha.slice(0, 7) : 'no revision'}
+                    {details.model.partial_update ? 'Partially updated' : diff.local.sha ? diff.local.sha.slice(0, 7) : 'no revision'}
                     <span className="sep">→</span>
                     {diff.upstream.sha.slice(0, 7)}
                   </p>
@@ -456,13 +451,8 @@ export function LibrarySurface({
   )
 }
 
-// The console column's manage controls for a copy: verify, move, cache,
-// remove, and runtime dispatch. Rendered alongside the reading panels so
-// they stay visible while the card or the file list is being read.
-// The copy's manage controls, one panel open at a time. The ops line
-// above decides which panel is open (integrity / delete / runtime);
-// "Verify" and "Move…" arrive as intents so the right control acts at
-// once. Everything the console column held lives here, full width.
+// The model page opens one panel at a time. An intent can start verification
+// immediately or open the destination picker for a move.
 export function LibraryConsole({
   source,
   repoId,
@@ -471,7 +461,6 @@ export function LibraryConsole({
   onChanged,
   onToast,
   onDeleted,
-  canManageRuntimes,
   panel,
   intent = null,
 }: {
@@ -482,8 +471,7 @@ export function LibraryConsole({
   onChanged?: () => void
   onToast: (message: string, tone?: 'success' | 'error') => void
   onDeleted?: () => void
-  canManageRuntimes: boolean
-  panel: 'integrity' | 'delete' | 'runtime' | null
+  panel: 'integrity' | 'delete' | null
   intent?: 'verify' | 'move' | null
 }) {
   const [error, setError] = useState('')
@@ -494,12 +482,6 @@ export function LibraryConsole({
   const [deleteConfirm, setDeleteConfirm] = useState('')
   const [copiedId, setCopiedId] = useState(false)
   const [deleteError, setDeleteError] = useState('')
-  const [runtimeTargets, setRuntimeTargets] = useState<RuntimeTarget[]>([])
-  const [runtimeTargetId, setRuntimeTargetId] = useState('')
-  const [runtimeModelName, setRuntimeModelName] = useState('')
-  const [runtimeSourceFile, setRuntimeSourceFile] = useState('')
-  const [runtimeJob, setRuntimeJob] = useState<RuntimeJob | null>(null)
-  const [dispatching, setDispatching] = useState(false)
   const [locations, setLocations] = useState<StorageLocationInfo[]>([])
   const [moveDestination, setMoveDestination] = useState('')
   const [moving, setMoving] = useState(false)
@@ -510,7 +492,6 @@ export function LibraryConsole({
   const currentLocation = details.model.location || 'primary'
   const moveCandidates = locations.filter((location) => location.name !== currentLocation)
   const selectedMoveDestination = moveDestination || moveCandidates[0]?.name || ''
-  const activeRuntimeStatuses = ['queued', 'preparing', 'transferring', 'loading']
 
   useEffect(() => {
     setError('')
@@ -520,15 +501,12 @@ export function LibraryConsole({
     setDeletePhase('idle')
     setDeleteConfirm('')
     setDeleteError('')
-    setRuntimeJob(null)
-    setRuntimeModelName(repoId ? repoId.replace('/', '-').toLowerCase() : '')
-    setRuntimeSourceFile('')
     setMoveDestination('')
     setMoveError('')
     setVerifyReport(null)
     setVerifyPhase('idle')
     setVerifyError('')
-  }, [repoId])
+  }, [repoId, source])
 
   // The ops line opens this panel with an intent: "Verify" runs the
   // check immediately, "Move…" leaves the move select primed.
@@ -539,25 +517,6 @@ export function LibraryConsole({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [panel, intent])
-
-  useEffect(() => {
-    if (!repoId || !canManageRuntimes) {
-      setRuntimeTargets([])
-      setRuntimeTargetId('')
-      return
-    }
-    api
-      .runtimeTargets()
-      .then((payload) => {
-        setRuntimeTargets(payload.items)
-        setRuntimeTargetId((current) =>
-          payload.items.some((target) => target.id === current)
-            ? current
-            : payload.items[0]?.id || '',
-        )
-      })
-      .catch(() => setRuntimeTargets([]))
-  }, [canManageRuntimes, repoId])
 
   useEffect(() => {
     if (details.model.storage_backend !== 'filesystem') {
@@ -577,24 +536,6 @@ export function LibraryConsole({
       ignore = true
     }
   }, [details.model.storage_backend, details.model.repo_id])
-
-  useEffect(() => {
-    if (!runtimeJob || !activeRuntimeStatuses.includes(runtimeJob.status)) return
-    const timer = window.setTimeout(() => {
-      api
-        .runtimeJob(runtimeJob.id)
-        .then((next) => {
-          setRuntimeJob(next)
-          if (next.status === 'ready') {
-            onToast(`${next.runtime_model_name} is ready on ${next.target_name}.`)
-          } else if (next.status === 'failed') {
-            onToast(next.error || 'Runtime load failed.', 'error')
-          }
-        })
-        .catch(() => undefined)
-    }, 1200)
-    return () => window.clearTimeout(timer)
-  }, [onToast, runtimeJob])
 
   async function changeCache() {
     if (details.model.storage_backend !== 's3') return
@@ -734,28 +675,6 @@ export function LibraryConsole({
       const message = reason instanceof Error ? reason.message : 'Could not delete this model.'
       setDeleteError(message)
       onToast(message, 'error')
-    }
-  }
-
-  async function dispatchRuntime() {
-    if (!runtimeTargetId || !runtimeModelName.trim()) return
-    setDispatching(true)
-    setError('')
-    try {
-      const job = await api.loadRuntime(runtimeTargetId, {
-        repo_id: details.model.repo_id,
-        runtime_model_name: runtimeModelName.trim(),
-        source,
-        ...(runtimeSourceFile ? { source_file: runtimeSourceFile } : {}),
-      })
-      setRuntimeJob(job)
-      onToast(`${details.model.repo_id} was queued for ${job.target_name}.`)
-    } catch (reason) {
-      const message = reason instanceof Error ? reason.message : 'Could not send the model to the runtime.'
-      setError(message)
-      onToast(message, 'error')
-    } finally {
-      setDispatching(false)
     }
   }
 
@@ -1011,101 +930,9 @@ export function LibraryConsole({
           <p>
             {details.model.cached
               ? 'The durable S3 copy stays available.'
-              : 'Restore before loading this model in vLLM, llama.cpp, or another local runtime.'}
+              : 'Restore the files before loading this model from local storage.'}
           </p>
         </div>
-      )}
-      {panel === 'runtime' && canManageRuntimes && runtimeTargets.length > 0 && (
-        <section className="runtime-dispatch manage-section">
-          <div className="runtime-dispatch-title">
-            <Server size={17} />
-            <div>
-              <strong>Send to runtime</strong>
-              <p>Transfer to Ollama or start this shared path through a vLLM agent.</p>
-            </div>
-          </div>
-          <div className="runtime-dispatch-form">
-            <label>
-              Destination
-              <select
-                value={runtimeTargetId}
-                onChange={(event) => {
-                  setRuntimeTargetId(event.target.value)
-                  setRuntimeSourceFile('')
-                }}
-              >
-                {runtimeTargets.map((target) => (
-                  <option key={target.id} value={target.id}>
-                    {target.name} ({target.kind})
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              Served model name
-              <input
-                value={runtimeModelName}
-                onChange={(event) => setRuntimeModelName(event.target.value)}
-                maxLength={128}
-              />
-            </label>
-            {runtimeTargets.find((target) => target.id === runtimeTargetId)?.kind === 'ollama'
-              && details.files.filter((file) => file.path.toLowerCase().endsWith('.gguf')).length > 1 && (
-                <label className="runtime-source-field">
-                  GGUF quantization
-                  <select
-                    value={runtimeSourceFile}
-                    onChange={(event) => setRuntimeSourceFile(event.target.value)}
-                  >
-                    <option value="">Choose a GGUF file</option>
-                    {details.files
-                      .filter((file) => file.path.toLowerCase().endsWith('.gguf'))
-                      .map((file) => (
-                        <option key={file.path} value={file.path}>
-                          {file.path} ({formatBytes(file.size)})
-                        </option>
-                      ))}
-                  </select>
-                </label>
-              )}
-            <button
-              type="button"
-              className="download-button"
-              onClick={dispatchRuntime}
-              disabled={
-                dispatching
-                || !details.model.cached
-                || !runtimeTargetId
-                || !runtimeModelName.trim()
-                || (
-                  runtimeTargets.find((target) => target.id === runtimeTargetId)?.kind === 'ollama'
-                  && details.files.filter((file) => file.path.toLowerCase().endsWith('.gguf')).length > 1
-                  && !runtimeSourceFile
-                )
-                || Boolean(runtimeJob && activeRuntimeStatuses.includes(runtimeJob.status))
-              }
-            >
-              {dispatching || (runtimeJob && activeRuntimeStatuses.includes(runtimeJob.status))
-                ? <LoaderCircle size={16} className="spin" />
-                : <Rocket size={16} />}
-              {runtimeJob && activeRuntimeStatuses.includes(runtimeJob.status)
-                ? runtimeJob.message
-                : dispatching ? 'Queuing…' : 'Load model'}
-            </button>
-          </div>
-          {runtimeJob && (
-            <div className={`runtime-job-inline ${runtimeJob.status}`}>
-              <div>
-                <span>{runtimeJob.message}</span>
-                <strong>{runtimeJob.progress.toFixed(0)}%</strong>
-              </div>
-              <div className="job-progress">
-                <span style={{ width: `${runtimeJob.progress}%` }} />
-              </div>
-              {runtimeJob.error && <p>{runtimeJob.error}</p>}
-            </div>
-          )}
-        </section>
       )}
       {panel === 'integrity' && (details.unsafe_file_count > 0 ? (
         <div className="security-note warning">

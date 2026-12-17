@@ -27,7 +27,7 @@ def _boolean(name: str, default: bool) -> bool:
 @dataclass(frozen=True)
 class Settings:
     app_name: str = os.getenv("APP_NAME", BRAND.display_name)
-    app_version: str = os.getenv("APP_VERSION", "2.1.0")
+    app_version: str = os.getenv("APP_VERSION", "2.2.0")
     model_storage: Path = Path(os.getenv("MODEL_STORAGE", "/models")).expanduser().resolve()
     model_storage_backend: str = os.getenv("MODEL_STORAGE_BACKEND", "filesystem").strip().lower()
     data_dir: Path = Path(os.getenv("DATA_DIR", "/data")).expanduser().resolve()
@@ -57,6 +57,14 @@ class Settings:
     # bounded regardless of file size. ENABLE_XET=1 admits the faster
     # transport for those who have the RAM; see docs/downloads.md.
     enable_xet: bool = _boolean("ENABLE_XET", False)
+    # The audit log is opt-in; with it off the app behaves exactly as
+    # it does today. HASH-chained and append-only; AUDIT_LOG_STDOUT
+    # mirrors each row as JSONL for SIEM collection.
+    audit_log_enabled: bool = _boolean("AUDIT_LOG_ENABLED", False)
+    audit_log_stdout: bool = _boolean("AUDIT_LOG_STDOUT", False)
+    hub_enabled: bool = _boolean("HUB_ENABLED", False)
+    hub_providers: str = os.environ.get("HUB_PROVIDERS", "hf,modelscope")
+    audit_retention_days: int = _positive_int("AUDIT_RETENTION_DAYS", 90, 3650)
     accounts_enabled: bool = _boolean("ACCOUNTS_ENABLED", True)
     secure_cookies: bool = _boolean("SECURE_COOKIES", True)
     allow_insecure_cookies: bool = _boolean("ALLOW_INSECURE_COOKIES", False)
@@ -86,9 +94,6 @@ class Settings:
     session_ttl_hours: int = _positive_int("SESSION_TTL_HOURS", 720, 8760)
     upload_chunk_mb: int = _positive_int("UPLOAD_CHUNK_MB", 8, 64)
     max_upload_size_gb: int = _positive_int("MAX_UPLOAD_SIZE_GB", 1024, 16384)
-    runtime_targets_json: str = os.getenv("RUNTIME_TARGETS_JSON", "[]")
-    runtime_workers: int = _positive_int("RUNTIME_WORKERS", 2, 8)
-    runtime_api_token: str | None = os.getenv("RUNTIME_API_TOKEN") or None
     locations_json: str = os.getenv("LOCATIONS_JSON", "[]")
     watch_poll_minutes: int = _positive_int("WATCH_POLL_MINUTES", 120, 10080)
     s3_bucket: str | None = os.getenv("S3_BUCKET") or None

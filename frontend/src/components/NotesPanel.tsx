@@ -33,7 +33,7 @@ export function NotesPanel({ repoId, source, user, onToast }: NotesPanelProps) {
     setError('')
     if (!repoId) return
     api
-      .modelNotes(repoId)
+      .modelNotes(repoId, source)
       .then((payload) => {
         if (!ignore) {
           setNotes(payload.items)
@@ -48,7 +48,7 @@ export function NotesPanel({ repoId, source, user, onToast }: NotesPanelProps) {
     return () => {
       ignore = true
     }
-  }, [repoId])
+  }, [repoId, source])
 
   async function reload() {
     try {

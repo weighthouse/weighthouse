@@ -19,11 +19,10 @@ from .brand import BRAND
 from .config import Settings, repository_path, validate_repo_id
 from .database import Database
 from .hub_service import HubService
-from .sources import SOURCE_HUGGINGFACE, SourceRegistry, validate_source_id
+from .sources import SOURCE_HUGGINGFACE, SourceConfigError, SourceRegistry, huggingface_connection, validate_source_id
 from .indexer import LocalModelIndexer, directory_stats
 from .manifests import read_manifest, write_manifest
 from .planning import (
-    DOWNLOAD_MODES,
     DownloadPlan,
     PlanError,
     SelectionError,
@@ -32,7 +31,7 @@ from .planning import (
     resolve_selection,
 )
 from .storage import FilesystemModelStorage
-from .updates import merge_update_manifest
+from .updates import applyable_paths, build_update_diff, merge_update_manifest
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -102,7 +101,12 @@ class DownloadManager:
     def _resolve_source(self, source: str | None) -> str:
         if source is None or not str(source).strip():
             if self.sources is not None:
-                return self.sources.primary_id
+                primary = self.sources.primary_id
+                if primary is None:
+                    raise SourceConfigError(
+                        "No upstream source is enabled; this library serves stored copies only."
+                    )
+                return primary
             return SOURCE_HUGGINGFACE
         resolved = validate_source_id(str(source).strip())
         if self.sources is not None:
@@ -115,6 +119,21 @@ class DownloadManager:
         if resolved != SOURCE_HUGGINGFACE:
             raise ValueError(f"Downloads from source '{resolved}' are not available yet.")
         return resolved
+
+    def _update_target(self, repo_id: str, source: str) -> Path:
+        model = self.database.get_local_model(repo_id, source=source)
+        if not model:
+            raise ValueError("The tracked copy is no longer indexed.")
+        target = self.indexer.tracked_directory(model)
+        manifest = read_manifest(target)
+        if (
+            manifest.get("status") != "complete"
+            or manifest.get("repo_id") != repo_id
+            or (manifest.get("source") or SOURCE_HUGGINGFACE) != source
+            or not (manifest.get("selection") or {}).get("files")
+        ):
+            raise ValueError("The tracked copy no longer has a matching complete manifest.")
+        return target
 
     def queue(
         self,
@@ -150,7 +169,11 @@ class DownloadManager:
             )
         except SelectionError as error:
             raise ValueError(str(error)) from error
-        target = repository_path(validated, self.settings.model_storage, source=resolved_source)
+        target = (
+            self._update_target(validated, resolved_source)
+            if update_merge
+            else repository_path(validated, self.settings.model_storage, source=resolved_source)
+        )
         created = now_iso()
         requested_revision = revision.strip()
         if not requested_revision or requested_revision == "main":
@@ -196,6 +219,11 @@ class DownloadManager:
             # keeps its manifest in place during the transfer and merges
             # the plan into it on completion.
             payload["update_merge"] = True
+            # Use the frozen plan, not the requested globs. A selective
+            # update can leave both changes and additions outstanding.
+            manifest = read_manifest(target)
+            payload["update_base"] = manifest.get("downloaded_at")
+            payload["pending_update_paths"] = self._pending_paths(target, manifest, details, plan)
         record = {
             "id": uuid.uuid4().hex,
             "source": resolved_source,
@@ -218,6 +246,14 @@ class DownloadManager:
         download = self.database.create_download(record)
         self._dispatch()
         return download
+
+    @staticmethod
+    def _pending_paths(
+        target: Path, manifest: dict[str, Any], details: dict[str, Any], plan: DownloadPlan
+    ) -> list[str]:
+        diff = build_update_diff(manifest, details, root=target)
+        planned = {item["path"] for item in plan.files}
+        return [path for path in applyable_paths(diff) if path not in planned]
 
     def _plan(
         self,
@@ -270,7 +306,8 @@ class DownloadManager:
         target: Path,
         source: str = SOURCE_HUGGINGFACE,
     ) -> list[Any]:
-        if self.sources is not None and self.sources.resolve(source).provider == "modelscope":
+        profile = self.sources.resolve(source) if self.sources is not None else None
+        if profile and profile.provider == "modelscope":
             from .providers.modelscope import dry_run_file
 
             return [
@@ -279,13 +316,14 @@ class DownloadManager:
                     repo_id, sha, selection
                 )
             ]
+        endpoint, token = huggingface_connection(self.settings, profile)
         headers = {"user-agent": f"{BRAND.slug}/{self.settings.app_version}"}
         return snapshot_download(
             repo_id=repo_id,
             revision=sha,
             local_dir=target,
-            token=self.hub.settings.hf_token or False,
-            endpoint=self.hub.settings.hf_endpoint,
+            token=token or False,
+            endpoint=endpoint,
             allow_patterns=selection.allow_patterns or None,
             ignore_patterns=selection.ignore_patterns or None,
             max_workers=1,
@@ -460,7 +498,7 @@ class DownloadManager:
         if target and target.is_dir():
             with self._manifest_lock:
                 partial_bytes, _, _ = directory_stats(target)
-                if self._should_write_cancelled_manifest(target):
+                if not (download.get("payload") or {}).get("update_merge") and self._should_write_cancelled_manifest(target):
                     try:
                         write_manifest(
                             target,
@@ -590,6 +628,8 @@ class DownloadManager:
         payload = download.get("payload") or {}
         revision = (payload.get("plan") or {}).get("resolved_sha") or download["revision"]
         source = str(download.get("source") or SOURCE_HUGGINGFACE)
+        profile = self.sources.resolve(source) if self.sources is not None else None
+        provider = profile.provider if profile else SOURCE_HUGGINGFACE
         command = [
             sys.executable,
             "-m",
@@ -606,15 +646,14 @@ class DownloadManager:
             json.dumps(payload.get("ignore_patterns") or []),
             "--workers",
             str(self.settings.download_workers_per_job),
+            # The worker selects an SDK. Keep the deployment's source ID on the job.
             "--source",
-            source,
+            provider,
         ]
-        endpoint = self.settings.hf_endpoint
-        if self.sources is not None:
-            profile = self.sources.resolve(source)
-            if profile.provider == "modelscope":
-                # No pinned endpoint means "let the SDK probe its defaults".
-                endpoint = profile.endpoint or None
+        if profile and provider == "modelscope":
+            endpoint = profile.endpoint
+        else:
+            endpoint, _ = huggingface_connection(self.settings, profile)
         if endpoint:
             command += ["--endpoint", endpoint]
         return command
@@ -638,12 +677,14 @@ class DownloadManager:
             job_id = str(download_or_id)
             download = self.database.get_download(job_id) or {"id": job_id}
         source = str((download or {}).get("source") or SOURCE_HUGGINGFACE)
-        provider = self.sources.resolve(source).provider if self.sources is not None else "huggingface"
+        profile = self.sources.resolve(source) if self.sources is not None else None
         environment = os.environ.copy()
-        environment.pop("MODELSCOPE_API_TOKEN", None)
-        environment.pop("HF_TOKEN", None)
-        if provider == "modelscope":
-            profile = self.sources.resolve(source)
+        for name in ("HF_TOKEN", "HF_ENDPOINT", "MODELSCOPE_API_TOKEN", "MODELSCOPE_TOKEN", "MODELSCOPE_ENDPOINT"):
+            environment.pop(name, None)
+        if self.sources is not None:
+            for other in self.sources.enabled_sources():
+                environment.pop(other.token_env, None)
+        if profile and profile.provider == "modelscope":
             if profile.token:
                 environment["MODELSCOPE_API_TOKEN"] = profile.token
             if profile.endpoint:
@@ -654,12 +695,10 @@ class DownloadManager:
             environment["HF_HUB_DISABLE_XET"] = "1"
             return environment
         environment["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-        if self.settings.hf_token:
-            environment["HF_TOKEN"] = self.settings.hf_token
-        if provider == "huggingface" and self.sources is not None:
-            profile = self.sources.resolve(source)
-            if profile.token:
-                environment["HF_TOKEN"] = profile.token
+        endpoint, token = huggingface_connection(self.settings, profile)
+        environment["HF_ENDPOINT"] = endpoint
+        if token:
+            environment["HF_TOKEN"] = token
         job_id = str((download or {}).get("id") or "job")
         if self.settings.enable_xet:
             self.xet_log_path(job_id).parent.mkdir(parents=True, exist_ok=True)
@@ -724,12 +763,17 @@ class DownloadManager:
                 return
             self._raise_if_cancelled(cancel_event)
             repo_id = validate_repo_id(download["repo_id"])
-            target = repository_path(
-                repo_id,
-                self.settings.model_storage,
-                source=download.get("source") or SOURCE_HUGGINGFACE,
-            )
-            target.mkdir(parents=True, exist_ok=True)
+            payload = download.get("payload") or {}
+            update_merge = bool(payload.get("update_merge"))
+            source = download.get("source") or SOURCE_HUGGINGFACE
+            if update_merge:
+                # A paused or restarted job may outlive its storage configuration.
+                target = self._update_target(repo_id, source)
+                if str(target) != download.get("target_path"):
+                    raise ValueError("The tracked copy moved. Review the update again.")
+            else:
+                target = repository_path(repo_id, self.settings.model_storage, source=source)
+                target.mkdir(parents=True, exist_ok=True)
             self.database.update_download(
                 download_id,
                 status="preparing",
@@ -737,8 +781,6 @@ class DownloadManager:
                 updated_at=now_iso(),
             )
             self._raise_if_cancelled(cancel_event)
-            payload = download.get("payload") or {}
-            update_merge = bool(payload.get("update_merge"))
             plan_payload = payload.get("plan")
             plan = plan_from_payload(plan_payload) if plan_payload else None
             if plan is not None:
@@ -758,7 +800,9 @@ class DownloadManager:
             else:
                 # Legacy queued rows from before planning keep working: they
                 # resolve and gather metadata at run time exactly as before.
-                details = self.hub.model_details(repo_id, download["revision"])
+                details = self.hub.model_details(
+                    repo_id, download["revision"], source=download.get("source") or SOURCE_HUGGINGFACE
+                )
                 self._raise_if_cancelled(cancel_event)
                 total_bytes = int(details.get("total_bytes") or 0)
                 resolved_sha = details.get("sha")
@@ -771,10 +815,24 @@ class DownloadManager:
                     "gated": details.get("gated"),
                     "source_url": details.get("source_url"),
                 }
+            pending_paths = payload.get("pending_update_paths")
+            if update_merge and plan is not None:
+                # Older queued jobs predate pending paths. A retry can
+                # also follow a different update of the same copy.
+                manifest = read_manifest(target)
+                if pending_paths is None or payload.get("update_base") != manifest.get("downloaded_at"):
+                    details = self.hub.model_details(
+                        repo_id, plan.sha, source=download.get("source") or SOURCE_HUGGINGFACE
+                    )
+                    if details.get("sha") != plan.sha:
+                        raise ValueError("Could not confirm the queued update revision.")
+                    pending_paths = self._pending_paths(target, manifest, details, plan)
             # The transport that will run is recorded on the job so a
             # failure can be read against it: Xet buffers downloads in
             # memory, the HTTP stream does not.
-            engine = "xet" if self.settings.enable_xet else "http"
+            job_source = download.get("source") or SOURCE_HUGGINGFACE
+            provider = self.sources.resolve(job_source).provider if self.sources else SOURCE_HUGGINGFACE
+            engine = "xet" if provider == SOURCE_HUGGINGFACE and self.settings.enable_xet else "http"
             database_metadata["engine"] = engine
             if engine == "xet":
                 database_metadata["xet_log"] = str(self.xet_log_path(download_id))
@@ -785,7 +843,7 @@ class DownloadManager:
                 updated_at=now_iso(),
             )
             manifest_metadata = database_metadata
-            manifest_metadata["source"] = payload.get("source") or SOURCE_HUGGINGFACE
+            manifest_metadata["source"] = job_source
             if not update_merge:
                 # Tracked-update jobs leave the copy's complete manifest
                 # in place during the transfer; a crashed or cancelled
@@ -855,6 +913,7 @@ class DownloadManager:
                     written_at=completed_at,
                     disk_file_count=file_count,
                     disk_total_bytes=final_size,
+                    pending_paths=pending_paths,
                 )
             else:
                 manifest_document = {

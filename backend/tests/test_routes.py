@@ -35,6 +35,31 @@ EXPECTED_ROUTES: dict[str, set[str]] = {
 }
 
 EXPECTED_DYNAMIC_ROUTES: tuple[tuple[str, str], ...] = (
+    ("GET", "/api/groups"),
+    ("GET", "/api/models"),
+    ("GET", "/api/models/{repo_id:path}"),
+    ("GET", "/api/models/{repo_id:path}/tree/{revision}"),
+    ("GET", "/api/models/{repo_id:path}/tree/{revision}/{path:path}"),
+    ("GET", "/{repo_id:path}/raw/{revision}/{path:path}"),
+    ("GET", "/{repo_id:path}/resolve/{revision}/{path:path}"),
+    ("GET", "/api/v1/models/{repo_id:path}/repo"),
+    ("GET", "/api/v1/models/{repo_id:path}/repo/files"),
+    ("GET", "/openapi/v1/models"),
+    ("GET", "/openapi/v1/models/{owner}/{name}"),
+    ("GET", "/resolve/{repo_id:path}/{revision}/{path:path}"),
+    ("GET", "/api/me/atoms"),
+    ("GET", "/api/admin/status"),
+    ("GET", "/api/admin/audit-events"),
+    ("GET", "/api/uploads/repositories/grants"),
+    ("POST", "/api/uploads/repositories/grants"),
+    ("DELETE", "/api/uploads/repositories/grants"),
+    ("GET", "/api/admin/atoms"),
+    ("GET", "/api/admin/groups"),
+    ("POST", "/api/admin/groups"),
+    ("PATCH", "/api/admin/groups/{group_id}"),
+    ("DELETE", "/api/admin/groups/{group_id}"),
+    ("POST", "/api/admin/groups/{group_id}/members"),
+    ("DELETE", "/api/admin/groups/{group_id}/members/{user_id}"),
     ("GET", "/api/hub/models"),
     ("GET", "/api/hub/models/{repo_id:path}"),
     ("GET", "/api/hub/gguf-range"),
@@ -48,10 +73,6 @@ EXPECTED_DYNAMIC_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/api/downloads/{download_id}/move-to-front"),
     ("DELETE", "/api/downloads/{download_id}"),
     ("POST", "/api/downloads/clear"),
-    ("GET", "/api/runtime-jobs"),
-    ("GET", "/api/runtime-jobs/{job_id}"),
-    ("GET", "/api/runtimes"),
-    ("POST", "/api/runtimes/{target_id}/load"),
     ("GET", "/api/local-models"),
     ("POST", "/api/local-models/scan"),
     ("GET", "/api/local-models/{repo_id:path}"),
@@ -82,12 +103,25 @@ EXPECTED_DYNAMIC_ROUTES: tuple[tuple[str, str], ...] = (
 )
 
 
+def _walk(routes):
+    for route in routes:
+        if getattr(route, "routes", None) is not None and not getattr(route, "methods", None):
+            yield from _walk(route.routes)
+            continue
+        inner = getattr(route, "original_router", None)
+        inner_routes = getattr(inner, "routes", None) if inner is not None else None
+        if inner_routes:
+            yield from _walk(inner_routes)
+            continue
+        yield route
+
+
 def _registered() -> dict[tuple[str, str], str]:
-    """(method, path) -> handler name for every API route."""
+    """(method, path) -> handler name for every route."""
     table: dict[tuple[str, str], str] = {}
-    for route in app.routes:
+    for route in _walk(app.routes):
         path = getattr(route, "path", "")
-        if not path.startswith("/api/"):
+        if not path:
             continue
         methods = getattr(route, "methods", None) or set()
         for method in methods:

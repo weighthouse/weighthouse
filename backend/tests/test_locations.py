@@ -12,7 +12,6 @@ from app.config import Settings
 from app.database import Database
 from app.locations import (
     DEFAULT_LOCATION_NAME,
-    ENV_NAME,
     LocationError,
     find_location,
     parse_locations,

@@ -9,7 +9,6 @@ cross-repo note id may be addressed through another model's route.
 
 from __future__ import annotations
 
-from pathlib import Path
 
 import pytest
 
@@ -209,3 +208,27 @@ def test_share_route_returns_the_thread_with_author_names(client, library):
     assert bodies["member's private entry"]["shared"] == 0
     assert bodies["keeper's public entry"]["author_name"] == "Keeper"
     assert bodies["member's private entry"]["author_name"] == "Member"
+
+
+def test_same_repo_on_two_sources_keeps_separate_threads(client, library):
+    from app import main
+
+    repo = library["model"]
+    second = dict(_record(repo), source="modelscope", relative_path=f"modelscope/{repo}")
+    main.database.upsert_local_model(second)
+    path = f"/api/local-models/{repo}/notes"
+    headers = {"X-CSRF-Token": library["csrf"]}
+    ms = {"source": "modelscope"}
+    hf = {"source": "huggingface"}
+    note = client.post(path, params=ms, headers=headers, json={"body": "MS only"}).json()
+    assert note["source"] == "modelscope"
+    assert client.get(path, params=hf).json()["count"] == 0
+    item = f"{path}/{note['id']}"
+    assert client.patch(item, params=hf, headers=headers, json={"body": "wrong"}).status_code == 404
+    assert client.post(item + "/pin", params=hf, headers=headers, json={"pinned": True}).status_code == 404
+    assert client.post(item + "/share", params=hf, headers=headers, json={"shared": True}).status_code == 404
+    assert client.delete(item, params=hf, headers=headers).status_code == 404
+    shared = client.post(item + "/share", params=ms, headers=headers, json={"shared": True})
+    assert [row["body"] for row in shared.json()["items"]] == ["MS only"]
+    assert client.get(path, params=ms).json()["items"][0]["shared"]
+    assert client.get(path, params=hf).json()["count"] == 0

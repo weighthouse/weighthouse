@@ -3,7 +3,6 @@ platform as observed live on 2026-12-11 (see docs/sources.md)."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import httpx

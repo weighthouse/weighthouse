@@ -22,7 +22,6 @@ from pathlib import Path
 
 import pytest
 
-from app.brand import BRAND
 from app.config import Settings
 from app.database import Database
 from app.indexer import LocalModelIndexer
@@ -30,7 +29,7 @@ from app.manifests import (
     LEGACY_MANIFEST_FILENAME,
     MANIFEST_FILENAME,
 )
-from app.planning import PLANNER_VERSION, plan_from_payload
+from app.planning import plan_from_payload
 
 
 MANIFEST_V1_LEGACY = {

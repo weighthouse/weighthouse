@@ -1,55 +1,26 @@
 # Deployment
 
-Every deployment keeps its state in two host directories: one for model files, one for the `/data` state directory (SQLite database, download cache, uploads).
+## Docker Compose on a server
 
-## Route 1 — Compose directory (servers)
+Follow [Run it](../README.md#run-it) for the two-file install. Pick the host address before the first start. You can run Weighthouse on a NAS without a GPU. A mounted share must be available on the Docker host and writable by the container user (`PUID` and `PGID` default to `1000`).
 
-A production directory needs exactly two files: the compose file and the
-environment template. No repository checkout.
+The standard mounts are `MODEL_STORAGE_PATH` at `/models` and `./data` at `/data`. The service uses SQLite by default. See [additional disks](../docs/storage.md#named-locations), [PostgreSQL](../docs/postgres.md) and [network requirements](../docs/network.md) for other configurations.
 
-```sh
-mkdir weighthouse && cd weighthouse
-# Substitute your instance's git host in both URLs:
-curl -O https://GIT-HOST/Weighthouse/Weighthouse/raw/branch/main/docker-compose.yml
-curl -o .env https://GIT-HOST/Weighthouse/Weighthouse/raw/branch/main/.env.example
-```
+Compose reads `.env` when it creates the container. Use `docker compose up -d` after edits. A restart alone doesn't apply new environment values. See [Upgrading](../docs/upgrading.md) before replacing your Compose file.
 
-Edit `.env`, starting with `MODEL_STORAGE_PATH` (the host directory that
-holds model files), then:
+## Windows desktop helpers
 
-```sh
-docker compose up -d
-```
+For Docker Desktop, use the [batch files](desktop/) with a source checkout. Put them beside `docker-compose.yml` and `.env.example` in the repository root. They run from their own directory. Start creates `.env` if absent, builds the image and opens `http://localhost:7860`. Stop shuts down the Compose project.
 
-The compose file pulls the published `main` image. With a source checkout in
-the same directory you can rebuild it in place instead: `docker compose build`.
+For a local-only install, copy `.env.example` to `.env` and set `APP_PORT=127.0.0.1:7860` **before** using Start. For a prebuilt image use the Compose instructions above.
 
-## Route 2 — Windows desktop helpers
+## Source checkout
 
-`deploy/desktop/` holds two batch files for running Weighthouse on a
-workstation with Docker Desktop. They wrap plain `docker compose` commands:
-start (which creates `.env` from the template on first run, builds, and opens
-the browser) and stop. Copy the whole repository directory, or use Route 1
-plus these helpers; they work from any directory containing
-`docker-compose.yml`.
-
-## Route 3 — Source checkout
-
-Clone the repository, then either build outright:
+From the 2.2.0 source tree, prepare `.env` as above. To build locally with an explicit version and use that image, run
 
 ```sh
-docker compose up --build -d
+docker compose build --build-arg APP_VERSION=2.2.0 weighthouse
+docker compose up -d --no-build
 ```
 
-or run the backend and frontend directly — see
-[docs/development.md](../docs/development.md).
-
-## Notes
-
-- Pulling the image from a plain-HTTP registry (for example an internal
-  Forgejo) requires the host daemon to trust it:
-  `{"insecure-registries": ["registry-host:port"]}` in `/etc/docker/daemon.json`,
-  then restart Docker.
-- State lives in the two host directories. Back them up; upgrades or container replacements don't touch.
-- `MODEL_STORAGE_PATH` is bind-mounted read-write at `/models` in the
-  container. Every model Weighthouse indexes lives there.
+See [development](../docs/development.md) to run the backend and frontend directly.

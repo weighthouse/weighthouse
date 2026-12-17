@@ -139,8 +139,8 @@ class AuthService:
         name = display_name.strip() or normalized
         if len(name) > 80:
             raise ValueError("Display name must be 80 characters or fewer.")
-        if role not in {"admin", "member"}:
-            raise ValueError("Role must be admin or member.")
+        if role not in {"viewer", "member", "admin"}:
+            raise ValueError("Role must be viewer, member, or admin.")
         timestamp = utc_iso()
         return self.database.create_user(
             {

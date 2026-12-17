@@ -16,6 +16,7 @@ import {
   Plus,
   Trash2,
   UploadCloud,
+  User as UserGlyph,
   UserPlus,
   Users,
   X,
@@ -29,6 +30,8 @@ import {
   type FormEvent,
 } from 'react'
 import { api } from '../api'
+import { permissionLabel, type Access } from '../settings.ts'
+import { SettingRow } from './SettingRow'
 import { BRAND } from '../brand.ts'
 import type {
   AgentKeyCreated,
@@ -157,7 +160,7 @@ export function AuthScreen({
   )
 }
 
-export function SavedPage({ onToast, user }: { onToast: ToastHandler; user: User }) {
+export function SavedPage({ onToast }: { onToast: ToastHandler }) {
   const navigate = useNavigate()
   const [items, setItems] = useState<SavedModel[]>([])
   const [collections, setCollections] = useState<Collection[]>([])
@@ -230,6 +233,7 @@ export function SavedPage({ onToast, user }: { onToast: ToastHandler; user: User
     try {
       await api.saveModel({
         repo_id: item.repo_id,
+        source: item.source,
         note: draftNote,
         collection_ids: draftCollections,
         metadata: item.metadata,
@@ -409,12 +413,20 @@ export function UploadsPage({
   const [progress, setProgress] = useState<Record<string, number>>({})
   const [uploading, setUploading] = useState(false)
   const [creating, setCreating] = useState(false)
+  const [grantsOpen, setGrantsOpen] = useState<Record<string, boolean>>({})
+  const [grants, setGrants] = useState<Record<string, { principal_type: 'user' | 'group'; principal_id: string; principal_name: string; atom: string }[] | 'loading'>>({})
+  const [groupsMin, setGroupsMin] = useState<{ id: string; name: string; origin: 'local' | 'idp' }[]>([])
+  const [grantUser, setGrantUser] = useState('')
+  const [grantGroup, setGrantGroup] = useState('')
+  const [grantAtoms, setGrantAtoms] = useState<Set<string>>(new Set(['repo:read']))
+  const [granting, setGranting] = useState(false)
 
   const load = useCallback(async () => {
     try {
-      const [repos, runtime] = await Promise.all([api.uploadRepositories(), api.health()])
+      const [repos, runtime, groupsMinPayload] = await Promise.all([api.uploadRepositories(), api.health(), api.groupsMinimal().catch(() => ({ items: [] }))])
       setRepositories(repos.items)
       setHealth(runtime)
+      setGroupsMin(groupsMinPayload.items)
       setActiveRepo((current) => current || repos.items.find((item) => item.owner_id === user.id && item.status === 'uploading')?.repo_id || '')
     } catch (reason) {
       onToast(reason instanceof Error ? reason.message : 'Unable to load repositories', 'error')
@@ -489,6 +501,72 @@ export function UploadsPage({
       )
     } finally {
       setUploading(false)
+    }
+  }
+
+  async function toggleGrants(repository: OwnedRepository) {
+    const repoId = repository.repo_id
+    if (grantsOpen[repoId]) {
+      setGrantsOpen((current) => ({ ...current, [repoId]: false }))
+      return
+    }
+    setGrantsOpen((current) => ({ ...current, [repoId]: true }))
+    setGrants((current) => ({ ...current, [repoId]: 'loading' }))
+    try {
+      const payload = await api.repoGrants(repoId)
+      setGrants((current) => ({ ...current, [repoId]: payload.items }))
+    } catch (reason) {
+      onToast(reason instanceof Error ? reason.message : 'Could not load grants', 'error')
+      setGrantsOpen((current) => ({ ...current, [repoId]: false }))
+    }
+  }
+
+  async function addGrant(repository: OwnedRepository) {
+    const repoId = repository.repo_id
+    const atoms = [...grantAtoms]
+    if (atoms.length === 0) {
+      onToast('Pick at least one permission.', 'error')
+      return
+    }
+    setGranting(true)
+    try {
+      const userGrant = grantUser.trim()
+      if (userGrant) {
+        const users = await api.users()
+        const target = users.items.find((item) => item.username === userGrant.toLowerCase())
+        if (!target) {
+          onToast(`No account named ${userGrant}.`, 'error')
+          setGranting(false)
+          return
+        }
+        await api.setRepoGrants(repoId, { principal_type: 'user', principal_id: target.id, atoms })
+      } else if (grantGroup) {
+        await api.setRepoGrants(repoId, { principal_type: 'group', principal_id: grantGroup, atoms })
+      } else {
+        onToast('Type a username or pick a group.', 'error')
+        setGranting(false)
+        return
+      }
+      setGrantUser('')
+      setGrantGroup('')
+      onToast('Grant saved.')
+      const payload = await api.repoGrants(repoId)
+      setGrants((current) => ({ ...current, [repoId]: payload.items }))
+    } catch (reason) {
+      onToast(reason instanceof Error ? reason.message : 'Could not save the grant', 'error')
+    } finally {
+      setGranting(false)
+    }
+  }
+
+  async function removeGrant(repository: OwnedRepository, principalType: 'user' | 'group', principalId: string, atom: string) {
+    const repoId = repository.repo_id
+    try {
+      await api.revokeRepoGrant(repoId, principalType, principalId, atom)
+      const payload = await api.repoGrants(repoId)
+      setGrants((current) => ({ ...current, [repoId]: payload.items }))
+    } catch (reason) {
+      onToast(reason instanceof Error ? reason.message : 'Could not revoke the grant', 'error')
     }
   }
 
@@ -638,9 +716,92 @@ export function UploadsPage({
                     {repository.visibility === 'private' ? <Users size={14} /> : <LockKeyhole size={14} />}
                     {repository.visibility === 'private' ? 'Share locally' : 'Make private'}
                   </button>
+                  <button onClick={() => toggleGrants(repository)}>
+                    <KeyRound size={14} /> {grantsOpen[repository.repo_id] ? 'Hide grants' : 'Grants'}
+                  </button>
                   <button className="danger-text" onClick={() => deleteRepository(repository)}>
                     <Trash2 size={14} /> Delete
                   </button>
+                </div>
+              )}
+              {(repository.owner_id === user.id || user.role === 'admin') && grantsOpen[repository.repo_id] && (
+                <div className="repo-grants">
+                  <div className="repo-grants-head">
+                    <KeyRound size={13} aria-hidden="true" /> Grants for this repository
+                  </div>
+                  {grants[repository.repo_id] === 'loading' && <div className="empty-compact">Loading grants…</div>}
+                  {Array.isArray(grants[repository.repo_id]) && (
+                    <div className="grant-rows">
+                      {(grants[repository.repo_id] as { principal_type: 'user' | 'group'; principal_id: string; principal_name: string; atom: string }[]).map((grant) => (
+                        <div key={`${grant.principal_type}:${grant.principal_id}:${grant.atom}`} className="grant-row">
+                          <span className="grant-principal">
+                            {grant.principal_type === 'group' ? <Users size={12} aria-hidden="true" /> : <UserGlyph size={12} aria-hidden="true" />}
+                            {grant.principal_type === 'group' ? `group:${grant.principal_name}` : `@${grant.principal_name}`}
+                          </span>
+                          <code className="grant-atom">{grant.atom}</code>
+                          <button
+                            type="button"
+                            className="grant-revoke"
+                            aria-label="Revoke grant"
+                            onClick={() => removeGrant(repository, grant.principal_type, grant.principal_id, grant.atom)}
+                          >
+                            <X size={13} aria-hidden="true" />
+                          </button>
+                        </div>
+                      ))}
+                      {(grants[repository.repo_id] as { atom: string }[]).length === 0 && (
+                        <div className="empty-compact">No grants — private to you and admins.</div>
+                      )}
+                    </div>
+                  )}
+                  <div className="grant-add">
+                    <input
+                      type="text"
+                      className="mono"
+                      placeholder="username"
+                      value={grantUser}
+                      onChange={(event) => setGrantUser(event.target.value)}
+                      maxLength={32}
+                      aria-label="Grant to username"
+                    />
+                    <select
+                      value={grantGroup}
+                      onChange={(event) => setGrantGroup(event.target.value)}
+                      aria-label="Grant to group"
+                    >
+                      <option value="">or pick a group…</option>
+                      {groupsMin.map((group) => (
+                        <option key={group.id} value={group.id}>{group.name}</option>
+                      ))}
+                    </select>
+                    <div className="grant-atoms">
+                      {['repo:read', 'repo:download', 'repo:admin', 'repo:delete'].map((atom) => (
+                        <label key={atom}>
+                          <input
+                            type="checkbox"
+                            checked={grantAtoms.has(atom)}
+                            onChange={(event) =>
+                              setGrantAtoms((current) => {
+                                const next = new Set(current)
+                                if (event.target.checked) next.add(atom)
+                                else next.delete(atom)
+                                return next
+                              })
+                            }
+                          />
+                          <code>{atom}</code>
+                        </label>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      className="secondary-button compact"
+                      disabled={granting}
+                      onClick={() => addGrant(repository)}
+                    >
+                      {granting ? <LoaderCircle size={13} className="spin" /> : <Plus size={13} />} Grant
+                    </button>
+                  </div>
                 </div>
               )}
             </article>
@@ -652,41 +813,17 @@ export function UploadsPage({
   )
 }
 
-export function AccountAdmin({
-  user,
-  users,
-  onUsersChanged,
-  onToast,
+export function MyAccount({
+  user, access, onToast,
 }: {
   user: User
-  users: User[]
-  onUsersChanged?: () => void
+  access: Access
   onToast: ToastHandler
 }) {
-  const [username, setUsername] = useState('')
-  const [displayName, setDisplayName] = useState('')
-  const [password, setPassword] = useState('')
-  const [creating, setCreating] = useState(false)
+  const { role, groups, atoms } = access
   const [currentPassword, setCurrentPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [changingPassword, setChangingPassword] = useState(false)
-
-  async function createMember(event: FormEvent) {
-    event.preventDefault()
-    setCreating(true)
-    try {
-      await api.createUser({ username, display_name: displayName, password })
-      setUsername('')
-      setDisplayName('')
-      setPassword('')
-      onUsersChanged?.()
-      onToast('Member account created.')
-    } catch (reason) {
-      onToast(reason instanceof Error ? reason.message : 'Unable to create account', 'error')
-    } finally {
-      setCreating(false)
-    }
-  }
 
   async function changePassword(event: FormEvent) {
     event.preventDefault()
@@ -707,14 +844,167 @@ export function AccountAdmin({
   }
 
   return (
-    <div className="settings-section" id="accounts">
-      <div className="s-head">
-        <h2>Accounts</h2>
-      </div>
+    <>
+      <section className="settings-section">
+        <div className="s-head"><h2>{user.display_name}</h2></div>
+        <div className="settings-rows">
+          <SettingRow k="Username" v={<code>@{user.username}</code>} />
+          <SettingRow k="Role" v={role} />
+          <SettingRow k="Access groups" v={groups.map(group => group.name).join(', ') || 'None'} />
+        </div>
+        <details className="settings-disclosure">
+          <summary>View permissions ({atoms.length})</summary>
+          <div className="permission-list">
+            {atoms.map(id => <span key={id}>{permissionLabel(id)}<code>{id}</code></span>)}
+          </div>
+        </details>
+      </section>
+      <section className="settings-section">
+        <div className="s-head"><h2>Change password</h2></div>
+        <form className="inline-form settings-form" onSubmit={changePassword}>
+          <div className="field">
+            <label className="field-label" htmlFor="pw-current">Current password</label>
+            <input
+              id="pw-current"
+              autoComplete="current-password"
+              type="password"
+              value={currentPassword}
+              onChange={(event) => setCurrentPassword(event.target.value)}
+              maxLength={256}
+              required
+            />
+          </div>
+          <div className="field">
+            <label className="field-label" htmlFor="pw-new">
+              New password <small>12+ characters</small>
+            </label>
+            <input
+              id="pw-new"
+              autoComplete="new-password"
+              type="password"
+              value={newPassword}
+              onChange={(event) => setNewPassword(event.target.value)}
+              minLength={12}
+              maxLength={256}
+              required
+            />
+          </div>
+          <button className="secondary-button form-actions" disabled={changingPassword}>
+            {changingPassword ? <LoaderCircle size={15} className="spin" /> : <LockKeyhole size={15} />}
+            Update password
+          </button>
+        </form>
+      </section>
+    </>
+  )
+}
 
-      <div className="subhead">
-        <h3>Members</h3>
+export function AccountAdmin({
+  users, onUsersChanged, onToast,
+}: {
+  users: User[]
+  onUsersChanged: () => void
+  onToast: ToastHandler
+}) {
+  const [showCreate, setShowCreate] = useState(false)
+  const [username, setUsername] = useState('')
+  const [displayName, setDisplayName] = useState('')
+  const [password, setPassword] = useState('')
+  const [creating, setCreating] = useState(false)
+  const [newRole, setNewRole] = useState<'member' | 'viewer'>('member')
+
+  function closeForm() {
+    setUsername('')
+    setDisplayName('')
+    setPassword('')
+    setNewRole('member')
+    setShowCreate(false)
+  }
+
+  async function createMember(event: FormEvent) {
+    event.preventDefault()
+    setCreating(true)
+    try {
+      await api.createUser({ username, display_name: displayName, password, role: newRole })
+      closeForm()
+      onUsersChanged()
+      onToast('Account created.')
+    } catch (reason) {
+      onToast(reason instanceof Error ? reason.message : 'Unable to create account', 'error')
+    } finally {
+      setCreating(false)
+    }
+  }
+
+  return (
+    <section className="settings-section">
+      <div className="s-head">
+        <h2>Members ({users.length})</h2>
+        {!showCreate && (
+          <button className="secondary-button compact" onClick={() => setShowCreate(true)}>
+            <UserPlus size={15} /> Add account
+          </button>
+        )}
       </div>
+      {showCreate && (
+        <form className="inline-form settings-form" onSubmit={createMember}>
+          <div className="field">
+            <label className="field-label" htmlFor="member-display">Display name</label>
+            <input
+              id="member-display"
+              value={displayName}
+              onChange={(event) => setDisplayName(event.target.value)}
+              placeholder="Mira"
+              maxLength={80}
+            />
+          </div>
+          <div className="field">
+            <label className="field-label" htmlFor="member-username">Username</label>
+            <input
+              id="member-username"
+              className="mono"
+              value={username}
+              onChange={(event) => setUsername(event.target.value.toLowerCase())}
+              placeholder="mira"
+              maxLength={32}
+              required
+            />
+          </div>
+          <div className="field">
+            <label className="field-label" htmlFor="member-password">
+              Password <small>12+ characters</small>
+            </label>
+            <input
+              id="member-password"
+              autoComplete="new-password"
+              type="password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              minLength={12}
+              maxLength={256}
+              required
+            />
+          </div>
+          <div className="field">
+            <label className="field-label" htmlFor="member-role">Role</label>
+            <select
+              id="member-role"
+              value={newRole}
+              onChange={(event) => setNewRole(event.target.value as 'member' | 'viewer')}
+            >
+              <option value="member">Member / Manage the library</option>
+              <option value="viewer">Viewer / Browse only by default</option>
+            </select>
+          </div>
+          <div className="form-actions">
+            <button className="secondary-button" disabled={creating}>
+              {creating ? <LoaderCircle size={15} className="spin" /> : <UserPlus size={15} />}
+              Create account
+            </button>
+            <button type="button" className="secondary-button" disabled={creating} onClick={closeForm}>Cancel</button>
+          </div>
+        </form>
+      )}
       {users.map((member) => (
         <div key={member.id} className="member-row">
           <span className="member-avatar" aria-hidden="true">
@@ -727,92 +1017,7 @@ export function AccountAdmin({
           <span className="m-role">{member.role}</span>
         </div>
       ))}
-
-      {user.role === 'admin' && (
-        <>
-          <div className="subhead">
-            <h3>Add a member</h3>
-          </div>
-          <form className="inline-form" onSubmit={createMember}>
-            <div className="field">
-              <label className="field-label" htmlFor="member-display">Display name</label>
-              <input
-                id="member-display"
-                value={displayName}
-                onChange={(event) => setDisplayName(event.target.value)}
-                placeholder="Mira"
-                maxLength={80}
-              />
-            </div>
-            <div className="field">
-              <label className="field-label" htmlFor="member-username">Username</label>
-              <input
-                id="member-username"
-                className="mono"
-                value={username}
-                onChange={(event) => setUsername(event.target.value.toLowerCase())}
-                placeholder="mira"
-                maxLength={32}
-                required
-              />
-            </div>
-            <div className="field">
-              <label className="field-label" htmlFor="member-password">
-                Password <small>12+ characters</small>
-              </label>
-              <input
-                id="member-password"
-                type="password"
-                value={password}
-                onChange={(event) => setPassword(event.target.value)}
-                minLength={12}
-                maxLength={256}
-                required
-              />
-            </div>
-            <button className="secondary-button" disabled={creating}>
-              {creating ? <LoaderCircle size={15} className="spin" /> : <UserPlus size={15} />}
-              Create member
-            </button>
-          </form>
-        </>
-      )}
-
-      <div className="subhead">
-        <h3>Change my password</h3>
-      </div>
-      <form className="inline-form two-col" onSubmit={changePassword}>
-        <div className="field">
-          <label className="field-label" htmlFor="pw-current">Current password</label>
-          <input
-            id="pw-current"
-            type="password"
-            value={currentPassword}
-            onChange={(event) => setCurrentPassword(event.target.value)}
-            maxLength={256}
-            required
-          />
-        </div>
-        <div className="field">
-          <label className="field-label" htmlFor="pw-new">
-            New password <small>12+ characters</small>
-          </label>
-          <input
-            id="pw-new"
-            type="password"
-            value={newPassword}
-            onChange={(event) => setNewPassword(event.target.value)}
-            minLength={12}
-            maxLength={256}
-            required
-          />
-        </div>
-        <button className="secondary-button" disabled={changingPassword}>
-          {changingPassword ? <LoaderCircle size={15} className="spin" /> : <LockKeyhole size={15} />}
-          Update password
-        </button>
-      </form>
-    </div>
+    </section>
   )
 }
 
@@ -822,12 +1027,10 @@ export function AgentKeysAdmin({
   user,
   users,
   onToast,
-  onCount,
 }: {
   user: User
   users: User[]
   onToast: ToastHandler
-  onCount?: (count: number) => void
 }) {
   const [keys, setKeys] = useState<AgentKeyRecord[]>([])
   const [ownerId, setOwnerId] = useState(user.id)
@@ -836,6 +1039,9 @@ export function AgentKeysAdmin({
   const [name, setName] = useState('')
   const [picked, setPicked] = useState<Set<string>>(new Set(AGENT_KEY_DEFAULT_SCOPES))
   const [creating, setCreating] = useState(false)
+  const [showCreate, setShowCreate] = useState(false)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [minted, setMinted] = useState<AgentKeyCreated | null>(null)
   const [copied, setCopied] = useState(false)
   const [openEvents, setOpenEvents] = useState<Record<string, AgentKeyEvent[] | 'loading'>>({})
@@ -846,7 +1052,7 @@ export function AgentKeysAdmin({
   const [showRevoked, setShowRevoked] = useState(false)
 
   const load = useCallback(() => {
-    if (user.role !== 'admin') return
+    setLoadFailed(false)
     api
       .agentKeys()
       .then((payload) => {
@@ -854,8 +1060,9 @@ export function AgentKeysAdmin({
         setScopeCatalog(payload.scopes || {})
         setMaxActive(payload.max_active)
       })
-      .catch(() => undefined)
-  }, [user.role])
+      .catch(() => setLoadFailed(true))
+      .finally(() => setLoading(false))
+  }, [])
 
   useEffect(() => {
     load()
@@ -864,9 +1071,12 @@ export function AgentKeysAdmin({
   const activeKeys = keys.filter((key) => !key.revoked_at)
   const revokedKeys = keys.filter((key) => key.revoked_at)
 
-  useEffect(() => {
-    onCount?.(activeKeys.length)
-  }, [activeKeys, onCount])
+  function closeForm() {
+    setName('')
+    setOwnerId(user.id)
+    setPicked(new Set(AGENT_KEY_DEFAULT_SCOPES))
+    setShowCreate(false)
+  }
 
   function toggleScope(scope: string, checked: boolean) {
     setPicked((current) => {
@@ -889,8 +1099,7 @@ export function AgentKeysAdmin({
       })
       setMinted(created)
       setCopied(false)
-      setName('')
-      setPicked(new Set(AGENT_KEY_DEFAULT_SCOPES))
+      closeForm()
       load()
       onToast('Agent key created. Copy the token now — it is shown once.')
     } catch (reason) {
@@ -990,6 +1199,7 @@ export function AgentKeysAdmin({
           <button
             type="button"
             className="secondary-button compact"
+            aria-expanded={Boolean(openEvents[key.id])}
             onClick={() => toggleHistory(key.id)}
           >
             {openEvents[key.id] ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
@@ -1018,9 +1228,11 @@ export function AgentKeysAdmin({
             {Array.isArray(openEvents[key.id]) && (openEvents[key.id] as AgentKeyEvent[]).map((event) => (
               <div key={event.id} className="key-event-row">
                 <span className="key-method">{event.method}</span>
-                <span className="key-path" title={event.path}>{event.path}</span>
-                <strong className={event.status < 400 ? 'good-text' : 'danger-text'}>
-                  {event.status}
+                <span className="key-path" title={event.path}>
+                  {event.path}{event.tool && ` / ${event.tool}`}
+                </span>
+                <strong className={event.status < 400 && (!event.tool_outcome || event.tool_outcome === 'success') ? 'good-text' : 'danger-text'}>
+                  {event.tool_outcome ? `${event.tool_outcome} / HTTP ${event.status}` : event.status}
                 </strong>
                 <small>{relativeTime(event.created_at)}</small>
               </div>
@@ -1031,94 +1243,21 @@ export function AgentKeysAdmin({
     ))
   }
 
-  if (user.role !== 'admin') return null
+  if (loading) return <p className="s-desc" role="status">Loading keys…</p>
 
   return (
-    <div className="settings-section" id="keys">
+    <section className="settings-section">
       <div className="s-head">
-        <h2>Agent keys</h2>
-        {maxActive > 0 && (
-          <span className="s-desc-inline">{activeKeys.length} of {maxActive} active</span>
+        <h2>Active keys {maxActive > 0 && <small>({activeKeys.length} of {maxActive})</small>}</h2>
+        {!showCreate && !minted && !loadFailed && (
+          <button className="secondary-button compact" onClick={() => setShowCreate(true)}>
+            <Plus size={15} /> Create key
+          </button>
         )}
-      </div>
-
-      <div className="key-rows">
-        {keyBlock(activeKeys)}
-        {activeKeys.length === 0 && revokedKeys.length === 0 && (
-          <div className="empty-compact">No agent keys yet.</div>
-        )}
-        {activeKeys.length === 0 && revokedKeys.length > 0 && (
-          <div className="empty-compact">No active agent keys.</div>
-        )}
-        {revokedKeys.length > 0 && (
-          <div className="key-revoked-shelf">
-            <button
-              type="button"
-              className="key-revoked-toggle"
-              onClick={() => setShowRevoked((open) => !open)}
-              aria-expanded={showRevoked}
-            >
-              {showRevoked ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-              Revoked keys ({revokedKeys.length})
-            </button>
-            {showRevoked && keyBlock(revokedKeys)}
-          </div>
-        )}
-      </div>
-
-      <div className="subhead">
-        <h3>Create a key</h3>
-        <p>A key acts as the account it belongs to.</p>
-      </div>
-      <form className="inline-form key-form" onSubmit={createKey}>
-        <div className="field">
-          <label className="field-label" htmlFor="key-name">Name</label>
-          <input
-            id="key-name"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            placeholder="e.g. inventory agent"
-            maxLength={60}
-            required
-          />
-        </div>
-        <div className="field">
-          <label className="field-label" htmlFor="key-owner">User</label>
-          <select
-            id="key-owner"
-            className="mono"
-            value={ownerId}
-            onChange={(event) => setOwnerId(event.target.value)}
-          >
-            {users.map((member) => (
-              <option key={member.id} value={member.id}>
-                {member.id === user.id ? `you (${member.display_name})` : `@${member.username}`}
-              </option>
-            ))}
-          </select>
-        </div>
-        <button className="secondary-button" disabled={creating || picked.size === 0}>
-          {creating ? <LoaderCircle size={15} className="spin" /> : <KeyRound size={15} />}
-          Mint key
-        </button>
-      </form>
-      <div className="scope-checks">
-        {Object.entries(scopeCatalog).map(([scope, description]) => (
-          <label key={scope} className="check">
-            <input
-              type="checkbox"
-              checked={picked.has(scope)}
-              onChange={(event) => toggleScope(scope, event.target.checked)}
-            />
-            <span>
-              <strong>{scope}</strong>
-              <small>{description}</small>
-            </span>
-          </label>
-        ))}
       </div>
       {minted && (
         <>
+          <p role="status" className="settings-note">Copy this token before leaving the panel. It is shown only once.</p>
           <div className="minted-box">
             <code title={minted.key}>{minted.key}</code>
             <button type="button" className="secondary-button compact" onClick={copyMintedToken}>
@@ -1138,6 +1277,88 @@ export function AgentKeysAdmin({
           {copied && <p className="copied-hint">Token copied!</p>}
         </>
       )}
-    </div>
+      {loadFailed && (
+        <p role="alert">Could not load agent keys. <button className="secondary-button compact" onClick={load}>Retry</button></p>
+      )}
+      {showCreate && (
+        <form className="inline-form settings-form" onSubmit={createKey}>
+          <div className="field">
+            <label className="field-label" htmlFor="key-name">Name</label>
+            <input
+              id="key-name"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              placeholder="e.g. inventory agent"
+              maxLength={60}
+              required
+            />
+          </div>
+          <div className="field">
+            <label className="field-label" htmlFor="key-owner">Owner</label>
+            <select
+              id="key-owner"
+              className="mono"
+              value={ownerId}
+              onChange={(event) => setOwnerId(event.target.value)}
+            >
+              {users.map((member) => (
+                <option key={member.id} value={member.id}>
+                  {member.id === user.id ? `you (${member.display_name})` : `@${member.username}`}
+                </option>
+              ))}
+            </select>
+          </div>
+          <fieldset className="key-scopes">
+            <legend>Scopes</legend>
+            <p className="s-desc">The owner identifies the account. The selected scopes determine what the key can do.</p>
+            <div className="scope-checks">
+              {Object.entries(scopeCatalog).map(([scope, description]) => (
+                <label key={scope} className="check">
+                  <input
+                    type="checkbox"
+                    checked={picked.has(scope)}
+                    onChange={(event) => toggleScope(scope, event.target.checked)}
+                  />
+                  <span>
+                    <strong>{scope}</strong>
+                    <small>{description}</small>
+                  </span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
+          <div className="form-actions">
+            <button className="secondary-button" disabled={creating || picked.size === 0}>
+              {creating ? <LoaderCircle size={15} className="spin" /> : <KeyRound size={15} />}
+              Mint key
+            </button>
+            <button type="button" className="secondary-button" disabled={creating} onClick={closeForm}>Cancel</button>
+          </div>
+        </form>
+      )}
+      <div className="key-rows">
+        {keyBlock(activeKeys)}
+        {!loadFailed && !showCreate && activeKeys.length === 0 && revokedKeys.length === 0 && (
+          <div className="empty-compact">No agent keys yet.</div>
+        )}
+        {!loadFailed && !showCreate && activeKeys.length === 0 && revokedKeys.length > 0 && (
+          <div className="empty-compact">No active agent keys.</div>
+        )}
+        {revokedKeys.length > 0 && (
+          <div className="key-revoked-shelf">
+            <button
+              type="button"
+              className="key-revoked-toggle"
+              onClick={() => setShowRevoked((open) => !open)}
+              aria-expanded={showRevoked}
+            >
+              {showRevoked ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              Revoked keys ({revokedKeys.length})
+            </button>
+            {showRevoked && keyBlock(revokedKeys)}
+          </div>
+        )}
+      </div>
+    </section>
   )
 }

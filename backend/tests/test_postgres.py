@@ -1,5 +1,4 @@
 import json
-import os
 import uuid
 
 import pytest
@@ -7,12 +6,8 @@ import pytest
 from app.database import INTEGRITY_ERRORS, Database
 
 
-POSTGRES_URL = os.getenv("TEST_POSTGRES_URL")
-
-
-@pytest.mark.skipif(not POSTGRES_URL, reason="TEST_POSTGRES_URL is not configured")
-def test_postgresql_database_crud_contract():
-    database = Database(POSTGRES_URL or "")
+def test_postgresql_database_crud_contract(postgres_url):
+    database = Database(postgres_url)
     database.initialize()
 
     suffix = uuid.uuid4().hex
@@ -20,7 +15,6 @@ def test_postgresql_database_crud_contract():
     username = f"Owner{suffix}"
     collection_id = f"collection-{suffix}"
     download_id = f"download-{suffix}"
-    runtime_job_id = f"runtime-{suffix}"
     repo_id = f"owner-{suffix}/model"
     timestamp = "2026-07-24T12:00:00+00:00"
 
@@ -83,29 +77,6 @@ def test_postgresql_database_crud_contract():
             }
         )
         assert database.get_download(download_id)["payload"]["mode"] == "full"
-
-        database.create_runtime_job(
-            {
-                "id": runtime_job_id,
-                "target_id": f"target-{suffix}",
-                "target_name": "PostgreSQL target",
-                "target_kind": "ollama",
-                "repo_id": repo_id,
-                "runtime_model_name": f"model-{suffix}",
-                "source_file": None,
-                "status": "ready",
-                "total_bytes": 7,
-                "processed_bytes": 7,
-                "progress": 100,
-                "message": "Ready",
-                "error": None,
-                "created_at": timestamp,
-                "updated_at": timestamp,
-                "completed_at": timestamp,
-                "user_id": user_id,
-            }
-        )
-        assert database.get_runtime_job(runtime_job_id)["status"] == "ready"
 
         database.upsert_local_model(
             {
@@ -184,10 +155,6 @@ def test_postgresql_database_crud_contract():
             connection.execute(
                 "DELETE FROM downloads WHERE id = ?",
                 (download_id,),
-            )
-            connection.execute(
-                "DELETE FROM runtime_jobs WHERE id = ?",
-                (runtime_job_id,),
             )
             connection.execute(
                 "DELETE FROM users WHERE id = ?",

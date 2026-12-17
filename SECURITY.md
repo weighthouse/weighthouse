@@ -1,11 +1,13 @@
 # Security policy
 
+For deployment guidance, see the [security model](docs/security.md) and [network requirements](docs/network.md).
+
 ## Supported versions
 
 | Version | Supported |
 |---|---|
-| 2.0.x | yes |
-| < 2.0 | no — upgrade first |
+| 2.2.x | yes |
+| < 2.2 | no — upgrade first |
 
 ## Reporting a vulnerability
 

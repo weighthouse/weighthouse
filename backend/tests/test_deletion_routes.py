@@ -77,7 +77,6 @@ def _seed_copy(booted: dict, repo_id: str) -> Path:
             },
         },
     )
-    from datetime import datetime, timezone
 
     moment = datetime.now(timezone.utc).isoformat(timespec="seconds")
     main_module.database.upsert_local_model(
@@ -107,7 +106,6 @@ def _seed_copy(booted: dict, repo_id: str) -> Path:
 
 
 def _reset_download(booted: dict, repo_id: str, user_id: str, status: str) -> str:
-    from datetime import datetime, timezone
 
     moment = datetime.now(timezone.utc).isoformat(timespec="seconds")
     record = booted["module"].database.create_download(
@@ -229,7 +227,6 @@ def test_unsafe_paths_map_to_409_on_file_deletion(client, booted_app):
 
 
 def test_download_access_control_and_cancel_state(client, booted_app):
-    from datetime import datetime, timezone
 
     module = booted_app["module"]
     users = module.database.list_users()

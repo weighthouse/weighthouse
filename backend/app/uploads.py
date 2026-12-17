@@ -256,7 +256,7 @@ class UploadManager:
             root = self._repository_root(repo_id)
             manifest = read_manifest(root)
             if not manifest:
-                manifest = self.model_storage.repository_manifest(repo_id) or {}
+                manifest = self.model_storage.repository_manifest(repo_id, source=SOURCE_USER_UPLOAD) or {}
             if not manifest:
                 raise ValueError("Repository manifest is missing or unreadable.")
             if (
@@ -264,7 +264,7 @@ class UploadManager:
                 or manifest.get("source") != "user-upload"
             ):
                 raise ValueError("Repository ownership could not be verified.")
-            self.model_storage.delete_repository(repo_id)
+            self.model_storage.delete_repository(repo_id, source=SOURCE_USER_UPLOAD)
             if root.exists():
                 shutil.rmtree(root)
             self.database.delete_owned_repository(repo_id, user_id)

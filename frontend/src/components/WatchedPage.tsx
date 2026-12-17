@@ -35,14 +35,10 @@ import {
 import { useNavigate } from 'react-router-dom'
 import { SourceBadge } from './SourceBadge'
 import { useScrollMemory } from '../useScrollMemory'
-import { WATCH_SORTS, sortWatchRows, watchLocation as copyLocation, type WatchSort } from '../watchQuery'
+import { WATCH_SORTS, copyKey, sortWatchRows, watchLocation as copyLocation, type WatchSort } from '../watchQuery'
 
 type ToastHandler = (message: string, tone?: 'success' | 'error') => void
 type GroupId = 'attention' | 'current' | 'unchecked'
-
-function rowKey(row: WatchRecord): string {
-  return `${row.source ?? 'huggingface'}:${row.repo_id}`
-}
 
 const GROUPS: { id: GroupId; title: string }[] = [
   { id: 'attention', title: 'Needs attention' },
@@ -122,13 +118,13 @@ export function WatchedPage({ onToast }: { onToast: ToastHandler }) {
   }
 
   function openReview(row: WatchRecord) {
-    if (expanded === rowKey(row)) {
+    if (expanded === copyKey(row)) {
       setExpanded(null)
       setDiff(null)
       setReviewError('')
       return
     }
-    setExpanded(rowKey(row))
+    setExpanded(copyKey(row))
     setDiff(null)
     setReviewError('')
     setPicked(new Set())
@@ -159,7 +155,7 @@ export function WatchedPage({ onToast }: { onToast: ToastHandler }) {
     try {
       await api.unwatchModel(row.repo_id, row.source)
       onToast(`${row.repo_id} is no longer watched.`)
-      if (expanded === rowKey(row)) setExpanded(null)
+      if (expanded === copyKey(row)) setExpanded(null)
       load()
     } catch (reason) {
       onToast(reason instanceof Error ? reason.message : 'Unable to unwatch.', 'error')
@@ -228,7 +224,7 @@ export function WatchedPage({ onToast }: { onToast: ToastHandler }) {
       return (
         <span className="state attn">
           <span className="glyph" aria-hidden="true">↻</span>
-          {row.has_copy ? 'Update available' : 'Changed upstream'}
+          {row.copy?.partial_update ? 'Partially updated' : row.has_copy ? 'Update available' : 'Changed upstream'}
           {when && <span className="detail">changed {when}</span>}
         </span>
       )
@@ -288,7 +284,7 @@ export function WatchedPage({ onToast }: { onToast: ToastHandler }) {
               type="button"
               className="download-button compact"
               onClick={() => openReview(row)}
-              aria-expanded={expanded === rowKey(row)}
+              aria-expanded={expanded === copyKey(row)}
             >
               Review diff
             </button>
@@ -306,7 +302,7 @@ export function WatchedPage({ onToast }: { onToast: ToastHandler }) {
     }
 
     return (
-      <div key={rowKey(row)}>
+      <div key={copyKey(row)}>
         <div
           className="row clickable-row"
           role="button"
@@ -331,7 +327,7 @@ export function WatchedPage({ onToast }: { onToast: ToastHandler }) {
           ))}
           {cells.actions}
         </div>
-        {expanded === rowKey(row) && (
+        {expanded === copyKey(row) && (
           <div className="diff-panel-row" onClick={(event) => event.stopPropagation()}>
             {reviewPhase === 'loading' && (
               <div className="diff-loading">
@@ -345,7 +341,7 @@ export function WatchedPage({ onToast }: { onToast: ToastHandler }) {
                   <div>
                     <h2>Update diff</h2>
                     <p className="meta-line">
-                      {diff.local.sha ? diff.local.sha.slice(0, 7) : 'no revision'}
+                      {row.copy?.partial_update ? 'Partially updated' : diff.local.sha ? diff.local.sha.slice(0, 7) : 'no revision'}
                       <span className="sep">→</span>
                       {diff.upstream.sha.slice(0, 7)}
                     </p>

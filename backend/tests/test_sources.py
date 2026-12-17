@@ -99,11 +99,43 @@ def test_modelscope_only_deployment(monkeypatch: pytest.MonkeyPatch):
     assert {profile.id for profile in registry.enabled_sources()} == {"modelscope"}
 
 
-def test_all_sources_disabled_is_a_boot_error(monkeypatch: pytest.MonkeyPatch):
+def test_all_sources_disabled_is_a_closed_library(monkeypatch: pytest.MonkeyPatch):
     _clear_env(monkeypatch)
+    registry = build_sources(_settings(disable_huggingface=True))
+    assert registry.enabled_sources() == []
+    assert registry.primary_id is None
+
+    # Fetches are refused with one honest error; stored copies are served.
     with pytest.raises(SourceConfigError) as error:
-        build_sources(_settings(disable_huggingface=True))
-    assert "No sources are enabled" in str(error.value)
+        registry.primary
+    assert "stored copies only" in str(error.value)
+
+    with pytest.raises(SourceConfigError):
+        registry.resolve(None)
+    with pytest.raises(SourceConfigError):
+        registry.get("huggingface")
+
+    payload = registry.health_payload()
+    assert all(entry["enabled"] is False for entry in payload)
+
+
+def test_closed_library_downloads_refuse_honestly(monkeypatch: pytest.MonkeyPatch):
+    _clear_env(monkeypatch)
+    registry = build_sources(_settings(disable_huggingface=True))
+
+    from app import downloads as downloads_module
+    from app import main as main_module  # noqa: F401 - ensure import side is fine
+
+    manager = downloads_module.DownloadManager(
+        _settings(disable_huggingface=True),
+        main_module.database,
+        None,
+        None,
+        None,
+        sources=registry,
+    )
+    with pytest.raises(SourceConfigError):
+        manager._resolve_source(None)
 
 
 def test_sources_json_custom_profile(monkeypatch: pytest.MonkeyPatch):
@@ -443,6 +475,13 @@ def _legacy_database(path: Path) -> None:
         connection.close()
 
 
+def test_new_library_does_not_create_retired_job_table(tmp_path: Path):
+    database = Database(tmp_path / "library.sqlite3")
+    database.initialize()
+    with database.connect() as connection:
+        assert connection.execute("PRAGMA table_info(runtime_jobs)").fetchall() == []
+
+
 def test_legacy_database_migrates_preserving_rows(tmp_path: Path):
     path = tmp_path / "library.sqlite3"
     _legacy_database(path)
@@ -463,8 +502,12 @@ def test_legacy_database_migrates_preserving_rows(tmp_path: Path):
     assert database.get_card_snapshot("acme/rocket", "sha")["source"] == "huggingface"
     downloads = database.get_download("d-1")
     assert downloads["source"] == "huggingface"
-    runtime = database.get_runtime_job("j-1")
-    assert runtime["source"] == "huggingface"
+    # Retired engine jobs stay intact, even for a pre-source database.
+    with database.connect() as connection:
+        old_job = connection.execute("SELECT * FROM runtime_jobs WHERE id = 'j-1'").fetchone()
+        assert old_job["status"] == "loading"
+        assert old_job["target_name"] == "vllm-1"
+        assert "source" not in old_job.keys()
 
 
 def test_migrated_database_accepts_same_repo_from_two_sources(tmp_path: Path):

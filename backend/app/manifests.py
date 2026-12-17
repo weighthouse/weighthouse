@@ -35,17 +35,6 @@ def is_manifest_name(name: str) -> bool:
     )
 
 
-def find_manifest(directory: Path) -> Path | None:
-    """Return the path of the manifest file in this directory, if any."""
-    path = directory / MANIFEST_FILENAME
-    if path.is_file():
-        return path
-    legacy = directory / LEGACY_MANIFEST_FILENAME
-    if legacy.is_file():
-        return legacy
-    return None
-
-
 def read_manifest(directory: Path) -> dict[str, Any]:
     """Return the directory's manifest as a dict, or {} when unreadable."""
     for filename in MANIFEST_FILENAMES:

@@ -8,10 +8,8 @@ the operator will run against their own terabytes.
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
-import pytest
 
 from app.config import Settings
 from app.database import Database

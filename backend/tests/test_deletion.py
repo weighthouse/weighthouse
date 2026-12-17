@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
@@ -177,7 +176,7 @@ class _RecordingStorage:
     def __init__(self) -> None:
         self.deleted: list[str] = []
 
-    def delete_repository(self, repo_id: str) -> None:
+    def delete_repository(self, repo_id: str, *, source: str) -> None:
         self.deleted.append(repo_id)
 
 

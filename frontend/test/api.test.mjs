@@ -172,3 +172,14 @@ test('a partial upload resumes from the recorded offset in chunks', async () => 
   assert.equal(puts[0].type, 'application/octet-stream')
   assert.deepEqual(progress, [6, 10])
 })
+
+
+test('saved edits and notes keep the selected source for identical repository names', async () => {
+  const calls = stubFetch(async () => ok({}))
+  await api.saveModel({ repo_id: 'acme/tiny', source: 'modelscope', note: 'MS only' })
+  await api.modelNotes('acme/tiny', 'modelscope')
+  await api.modelNotes('acme/tiny', 'huggingface')
+  assert.equal(JSON.parse(calls[0].init.body).source, 'modelscope')
+  assert.match(calls[1].path, /notes\?source=modelscope$/)
+  assert.match(calls[2].path, /notes\?source=huggingface$/)
+})

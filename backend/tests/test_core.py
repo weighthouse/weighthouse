@@ -1,6 +1,5 @@
 import json
 import sqlite3
-import time
 from io import BytesIO
 from pathlib import Path
 
@@ -10,7 +9,7 @@ import pytest
 
 from app.brand import BRAND
 from app.auth import AuthService, verify_password
-from app.config import Settings, repository_path, validate_repo_id
+from app.config import Settings, validate_repo_id
 from app.database import Database, _postgres_query
 from app.library_files import LEGACY_DB_FILENAME
 from app.downloads import DownloadManager
@@ -22,15 +21,8 @@ from app.manifests import (
     read_manifest,
     write_manifest,
 )
-from app.runtimes import (
-    RuntimeManager,
-    ollama_files,
-    parse_runtime_targets,
-    remote_model_path,
-)
 from app.storage import FilesystemModelStorage, S3ModelStorage
 from app.uploads import UploadManager, validate_upload_path
-from app.vllm_agent import AgentSettings, VllmProcessManager
 
 class FakeS3Client:
     def __init__(self):
@@ -654,7 +646,7 @@ def test_chunked_upload_is_confined_owned_and_indexed(tmp_path: Path):
     assert indexed_model["storage_backend"] == "s3"
     assert indexed_model["cached"] is True
     assert (
-        f"models/{repository['repo_id']}/{MANIFEST_FILENAME}"
+        f"models/.sources/user-upload/{repository['repo_id']}/{MANIFEST_FILENAME}"
         in fake_s3.objects
     )
     assert database.get_visible_local_model(owner["id"], repository["repo_id"]) is not None
@@ -669,9 +661,9 @@ def test_chunked_upload_is_confined_owned_and_indexed(tmp_path: Path):
     manager.delete_repository(
         repository["repo_id"], owner["id"], repository["repo_id"]
     )
-    assert not (storage / repository["repo_id"]).exists()
+    assert not (storage / "user-upload" / repository["repo_id"]).exists()
     assert not any(
-        key.startswith(f"models/{repository['repo_id']}/")
+        key.startswith(f"models/.sources/user-upload/{repository['repo_id']}/")
         for key in fake_s3.objects
     )
     assert database.get_owned_repository(repository["repo_id"]) is None
@@ -715,7 +707,7 @@ def test_s3_storage_sync_discover_evict_and_restore(tmp_path: Path):
         encoding="utf-8",
     )
     fake = FakeS3Client()
-    fake.objects["library/acme/tiny/obsolete.bin"] = b"old"
+    fake.objects["library/.sources/huggingface/acme/tiny/obsolete.bin"] = b"old"
     model_storage = S3ModelStorage(
         settings,
         client=fake,
@@ -724,9 +716,9 @@ def test_s3_storage_sync_discover_evict_and_restore(tmp_path: Path):
 
     uri = model_storage.sync_repository("acme/tiny", root)
 
-    assert uri == "s3://model-bucket/library/acme/tiny"
-    assert "library/acme/tiny/obsolete.bin" not in fake.objects
-    assert fake.uploads[-1] == f"library/acme/tiny/{MANIFEST_FILENAME}"
+    assert uri == "s3://model-bucket/library/.sources/huggingface/acme/tiny"
+    assert "library/.sources/huggingface/acme/tiny/obsolete.bin" not in fake.objects
+    assert fake.uploads[-1] == f"library/.sources/huggingface/acme/tiny/{MANIFEST_FILENAME}"
     remote_manifest = json.loads(fake.objects[fake.uploads[-1]])
     assert remote_manifest["storage_backend"] == "s3"
     assert remote_manifest["config"]["model_type"] == "llama"
@@ -765,252 +757,81 @@ def test_s3_restore_rejects_traversal_keys(tmp_path: Path):
 
     assert not (tmp_path / "models" / "acme" / "escape.bin").exists()
 
-def test_runtime_target_configuration_and_remote_path_mapping():
-    targets = parse_runtime_targets(
-        json.dumps(
-            [
-                {
-                    "id": "ollama-rig",
-                    "name": "Ollama rig",
-                    "kind": "ollama",
-                    "base_url": "http://192.0.2.36:11434",
-                    "keep_alive": "20m",
-                },
-                {
-                    "id": "vllm-rig",
-                    "name": "vLLM rig",
-                    "kind": "vllm",
-                    "base_url": "http://192.0.2.35:8090",
-                    "remote_model_root": "/mnt/nas/models",
-                    "token_env": "VLLM_AGENT_TOKEN",
-                },
-            ]
-        )
-    )
 
-    assert [target.kind for target in targets] == ["ollama", "vllm"]
-    assert targets[0].public()["transfer_mode"] == "blob-upload"
-    assert (
-        remote_model_path("/mnt/nas/models", "acme/tiny")
-        == "/mnt/nas/models/acme/tiny"
-    )
-    assert (
-        remote_model_path(r"Z:\models", "acme/tiny")
-        == r"Z:\models\acme\tiny"
-    )
-
-    with pytest.raises(ValueError, match="requires remote_model_root"):
-        parse_runtime_targets(
-            '[{"id":"bad","kind":"vllm","base_url":"http://rig:8090"}]'
-        )
-    with pytest.raises(ValueError, match="without credentials"):
-        parse_runtime_targets(
-            '[{"id":"bad","kind":"ollama","base_url":"http://user:pass@rig:11434"}]'
+def test_s3_same_id_lifecycle_is_source_scoped(tmp_path):
+    settings = Settings(model_storage=tmp_path, s3_bucket="bucket", s3_prefix="")
+    fake = FakeS3Client()
+    store = S3ModelStorage(settings, client=fake)
+    repo = "acme/tiny"
+    sources = ["huggingface", "modelscope", "campus-mirror", "user-upload"]
+    for source in sources:
+        root = tmp_path / source / repo
+        root.mkdir(parents=True)
+        (root / MANIFEST_FILENAME).write_text(json.dumps({
+            "repo_id": repo, "source": source, "status": "complete"
+        }))
+        (root / f"{source}.bin").write_text(source)
+        assert store.sync_repository(repo, root, source=source) == (
+            f"s3://bucket/.sources/{source}/{repo}"
         )
 
-def test_ollama_import_requires_explicit_choice_for_multiple_ggufs(tmp_path: Path):
-    root = tmp_path / "models" / "huggingface" / "acme" / "quantized"
-    root.mkdir(parents=True)
-    (root / "model-q4.gguf").write_bytes(b"q4")
-    (root / "model-q8.gguf").write_bytes(b"q8")
-
-    with pytest.raises(ValueError, match="multiple GGUF"):
-        ollama_files(root)
-    assert ollama_files(root, "model-q4.gguf") == [
-        (root / "model-q4.gguf").resolve()
-    ]
-    with pytest.raises(ValueError, match="invalid"):
-        ollama_files(root, "../secret.bin")
-
-def _wait_for_runtime_job(
-    database: Database, job_id: str, timeout: float = 3
-) -> dict:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        job = database.get_runtime_job(job_id)
-        if job and job["status"] in {"ready", "failed"}:
-            return job
-        time.sleep(0.01)
-    raise AssertionError("Runtime job did not finish in time")
-
-def test_runtime_manager_transfers_and_preloads_ollama_model(tmp_path: Path):
-    storage = (tmp_path / "models").resolve()
-    root = storage / "huggingface" / "acme" / "tiny-gguf"
-    root.mkdir(parents=True)
-    (root / "tiny.gguf").write_bytes(b"tiny-gguf-weights")
-    settings = Settings(
-        model_storage=storage,
-        data_dir=(tmp_path / "data").resolve(),
-        runtime_targets_json=json.dumps(
-            [
-                {
-                    "id": "ollama-rig",
-                    "name": "Ollama rig",
-                    "kind": "ollama",
-                    "base_url": "http://ollama.test:11434",
-                    "keep_alive": "15m",
-                }
-            ]
-        ),
-    )
-    database = Database(settings.database_path)
-    database.initialize()
-    user = AuthService(settings, database).create_user(
-        "owner", "Owner", "correct horse battery", "admin"
-    )
-    indexer = LocalModelIndexer(settings, database)
-    indexer.scan()
-    requests: list[tuple[str, str, bytes]] = []
-
-    def handler(request: httpx.Request):
-        content = request.read()
-        requests.append((request.method, request.url.path, content))
-        if request.method == "HEAD":
-            return httpx.Response(404)
-        if request.url.path.startswith("/api/blobs/"):
-            return httpx.Response(201)
-        if request.url.path == "/api/create":
-            return httpx.Response(200, json={"status": "success"})
-        if request.url.path == "/api/generate":
-            return httpx.Response(200, json={"done": True})
-        return httpx.Response(404)
-
-    transport = httpx.MockTransport(handler)
-    manager = RuntimeManager(
-        settings,
-        database,
-        client_factory=lambda _: httpx.Client(transport=transport),
-    )
-    model = database.get_local_model("acme/tiny-gguf")
-    assert model is not None
-    job = manager.queue(
-        "ollama-rig", model, "acme-tiny", None, user_id=user["id"]
-    )
-    finished = _wait_for_runtime_job(database, job["id"])
-    manager.shutdown()
-
-    assert finished["status"] == "ready"
-    assert finished["progress"] == 100
-    assert any(method == "POST" and path.startswith("/api/blobs/") for method, path, _ in requests)
-    create_payload = json.loads(
-        next(content for method, path, content in requests if path == "/api/create")
-    )
-    assert create_payload["model"] == "acme-tiny"
-    assert set(create_payload["files"]) == {"tiny.gguf"}
-    preload_payload = json.loads(
-        next(content for method, path, content in requests if path == "/api/generate")
-    )
-    assert preload_payload["keep_alive"] == "15m"
-
-def test_runtime_manager_maps_shared_model_path_for_vllm_agent(tmp_path: Path):
-    storage = (tmp_path / "models").resolve()
-    root = storage / "huggingface" / "acme" / "tiny"
-    root.mkdir(parents=True)
-    (root / "config.json").write_text("{}", encoding="utf-8")
-    (root / "model.safetensors").write_bytes(b"weights")
-    settings = Settings(
-        model_storage=storage,
-        data_dir=(tmp_path / "data").resolve(),
-        runtime_targets_json=json.dumps(
-            [
-                {
-                    "id": "vllm-rig",
-                    "name": "vLLM rig",
-                    "kind": "vllm",
-                    "base_url": "http://vllm-agent.test:8090",
-                    "remote_model_root": "/srv/nas/models",
-                }
-            ]
-        ),
-    )
-    database = Database(settings.database_path)
-    database.initialize()
-    user = AuthService(settings, database).create_user(
-        "owner", "Owner", "correct horse battery", "admin"
-    )
-    LocalModelIndexer(settings, database).scan()
-    payloads: list[dict] = []
-
-    def handler(request: httpx.Request):
-        payloads.append(json.loads(request.read()))
-        return httpx.Response(200, json={"status": "ready"})
-
-    manager = RuntimeManager(
-        settings,
-        database,
-        client_factory=lambda _: httpx.Client(
-            transport=httpx.MockTransport(handler)
-        ),
-    )
-    model = database.get_local_model("acme/tiny")
-    assert model is not None
-    job = manager.queue(
-        "vllm-rig", model, "tiny-chat", None, user_id=user["id"]
-    )
-    finished = _wait_for_runtime_job(database, job["id"])
-    manager.shutdown()
-
-    assert finished["status"] == "ready"
-    assert payloads == [
-        {
-            "repo_id": "acme/tiny",
-            "model_path": "/srv/nas/models/huggingface/acme/tiny",
-            "served_model_name": "tiny-chat",
+    assert {r["source"] for r in store.discover_repositories()} == set(sources)
+    for source in sources:
+        store.evict_repository_cache(repo, source=source)
+        assert {f["path"] for f in store.list_repository_files(repo, source=source)["files"]} == {
+            MANIFEST_FILENAME, f"{source}.bin"
         }
-    ]
-
-def test_vllm_agent_confines_requested_models_to_shared_root(tmp_path: Path):
-    root = (tmp_path / "models").resolve()
-    allowed = root / "acme" / "tiny"
-    allowed.mkdir(parents=True)
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    manager = VllmProcessManager(
-        AgentSettings(
-            token="test-token",
-            model_root=root,
-            log_path=(tmp_path / "agent.log").resolve(),
-        )
-    )
-
-    assert manager._validated_model_path(str(allowed)) == allowed
-    with pytest.raises(ValueError, match="must stay inside"):
-        manager._validated_model_path(str(outside))
+        root = store.restore_repository(repo, source=source)
+        assert (root / f"{source}.bin").read_text() == source
+        store.delete_repository(repo, source=source)
+        assert store.repository_manifest(repo, source=source) is None
+    assert not fake.objects
 
 
-def test_fail_unfinished_runtime_jobs_marks_jobs_failed_with_the_product_name(tmp_path: Path):
-    settings = Settings(
-        model_storage=(tmp_path / "models").resolve(),
-        data_dir=(tmp_path / "data").resolve(),
-    )
-    database = Database(settings.database_path)
-    database.initialize()
-    database.create_runtime_job(
-        {
-            "id": "job-1",
-            "target_id": "target-1",
-            "target_name": "Rig",
-            "target_kind": "ollama",
-            "repo_id": "acme/model",
-            "runtime_model_name": "local-model",
-            "source_file": None,
-            "status": "loading",
-            "total_bytes": 0,
-            "processed_bytes": 0,
-            "progress": 0,
-            "message": "Transferring",
-            "error": None,
-            "created_at": "now",
-            "updated_at": "now",
-            "completed_at": None,
-            "user_id": None,
-        }
-    )
+@pytest.mark.parametrize("old_source", [None, "modelscope", "user-upload"])
+def test_s3_flat_copies_require_matching_identity_and_never_shadow_new_sync(tmp_path, old_source):
+    repo = "acme/tiny"
+    source = old_source or "huggingface"
+    other = "huggingface" if old_source else "modelscope"
+    fake = FakeS3Client()
+    store = S3ModelStorage(Settings(model_storage=tmp_path, s3_bucket="bucket"), client=fake)
+    manifest = {"status": "complete", "repo_id": repo}
+    if old_source:
+        manifest["source"] = old_source
+    fake.objects[f"models/{repo}/{LEGACY_MANIFEST_FILENAME}"] = json.dumps(manifest).encode()
+    fake.objects[f"models/{repo}/weights"] = b"legacy"
+    # An owner name may itself be a source id.
+    fake.objects["models/huggingface/acme/other"] = b"unrelated"
+    before = fake.objects.copy()
+    assert store.list_repository_files(repo, source=other) is None
+    with pytest.raises(FileNotFoundError):
+        store.restore_repository(repo, source=other)
+    with pytest.raises(ValueError, match="complete copy"):
+        store.evict_repository_cache(repo, source=other)
+    store.delete_repository(repo, source=other)
+    assert fake.objects == before
+    assert store.discover_repositories()[0]["source"] == source
+    root = store.restore_repository(repo, source=source)
+    assert (root / "weights").read_bytes() == b"legacy"
+    (root / "weights").write_bytes(b"updated")
+    uri = store.sync_repository(repo, root, source=source)
+    assert [r["remote_uri"] for r in store.discover_repositories()] == [uri]
+    assert fake.objects[f"models/{repo}/weights"] == b"legacy"
+    store.evict_repository_cache(repo, source=source)
+    store.restore_repository(repo, source=source)
+    assert (root / "weights").read_bytes() == b"updated"
+    store.delete_repository(repo, source=source)
+    assert fake.objects == {"models/huggingface/acme/other": b"unrelated"}
 
-    database.fail_unfinished_runtime_jobs("later")
 
-    job = database.get_runtime_job("job-1")
-    assert job is not None
-    assert job["status"] == "failed"
-    assert job["error"] == f"{BRAND.display_name} restarted before this runtime job completed."
-    assert job["completed_at"] == "later"
+def test_s3_rejects_source_mismatch(tmp_path):
+    store = S3ModelStorage(Settings(model_storage=tmp_path, s3_bucket="bucket"), client=FakeS3Client())
+    root = tmp_path / "modelscope/acme/tiny"
+    root.mkdir(parents=True)
+    payload = json.dumps({"status": "complete", "repo_id": "acme/tiny", "source": "huggingface"})
+    (root / MANIFEST_FILENAME).write_text(payload)
+    with pytest.raises(ValueError, match="source"):
+        store.sync_repository("acme/tiny", root, source="modelscope")
+    store.client.objects[f"models/.sources/modelscope/acme/tiny/{MANIFEST_FILENAME}"] = payload.encode()
+    assert store.discover_repositories() == []
+    assert store.repository_manifest("acme/tiny", source="modelscope") is None

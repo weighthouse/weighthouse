@@ -147,6 +147,7 @@ def test_payload_carries_the_copy_facts_the_rows_surface_needs(database: Databas
     )
     payload = build_watch_payload(row, database.get_local_model("acme/counted"))
     assert payload["copy"] == {
+        "partial_update": False,
         "size_bytes": 10,
         "location": "primary",
         "storage_backend": "filesystem",
@@ -273,7 +274,7 @@ def test_poller_checks_due_watches_and_advances_their_slots(
     ensure_watch(database, SNAPSHOT, "acme/distant", "owner-1", copy_sha=None, clock=_clock())
     fetches: list[str] = []
 
-    def fetch(repo_id: str) -> str | None:
+    def fetch(repo_id: str, source: str) -> str | None:
         fetches.append(repo_id)
         return "aaa111"
 
@@ -302,7 +303,7 @@ def test_poller_records_drift_through_its_own_hands(
     poller = WatchPoller(
         SimpleNamespace(watch_poll_minutes=120),
         database,
-        lambda repo_id: "sha-upstream",
+        lambda repo_id, source: "sha-upstream",
     )
     assert poller.work_pass() == 1
     row = database.get_watched_model("owner-1", "acme/echo")
@@ -322,7 +323,7 @@ def test_poller_failure_burns_the_slot_but_touches_nothing(
     )
     drifted = database.get_watched_model("owner-1", "acme/distant")
 
-    def broken(repo_id: str) -> str | None:
+    def broken(repo_id: str, source: str) -> str | None:
         raise RuntimeError("hub unreachable")
 
     from app.watch import WatchPoller
@@ -348,7 +349,7 @@ def test_poller_unreadable_upstream_is_unknown_not_clean(
     from app.watch import WatchPoller
 
     poller = WatchPoller(
-        SimpleNamespace(watch_poll_minutes=120), database, lambda repo_id: None
+        SimpleNamespace(watch_poll_minutes=120), database, lambda repo_id, source: None
     )
     assert poller.work_pass() == 1
     kept = database.get_watched_model("owner-1", "acme/distant")
@@ -362,10 +363,30 @@ def test_poller_thread_starts_and_stops_cleanly(database: Database):
     poller = WatchPoller(
         SimpleNamespace(watch_poll_minutes=120),
         database,
-        lambda repo_id: "sha",
+        lambda repo_id, source: "sha",
     )
     poller.start()
     assert poller._thread is not None and poller._thread.is_alive()
     poller.start()  # idempotent
     poller.stop(timeout=5.0)
     assert poller._thread is None
+
+
+def test_provider_type_error_never_retries_against_primary(database):
+    from app.watch import WatchPoller
+
+    calls = []
+
+    def fetch(repo_id, source=None):
+        calls.append(source)
+        if source == "modelscope":
+            raise TypeError("unexpected provider response")
+        return "wrong-source-revision"
+
+    row = ensure_watch(database, {"sha": "ms-base"}, "acme/tiny", "owner-1",
+                       copy_sha=None, clock=lambda: "2026-01-01", source="modelscope")
+    poller = WatchPoller(SimpleNamespace(), database, fetch)
+    assert not poller.check_one(row, "2026-01-02")
+    assert calls == ["modelscope"]
+    kept = database.get_watched_model("owner-1", "acme/tiny", source="modelscope")
+    assert kept["upstream_sha"] is None

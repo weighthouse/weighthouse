@@ -1,16 +1,24 @@
 # Accounts and uploads
 
-Accounts are local to the installation. There is no hosted identity service and no account data leaves the server. The first browser visit prompts the user to create the owner account; the owner creates member accounts from Settings.
+Accounts are local to the installation. The first person to complete setup becomes the administrator, so keep the service private until you've done that. Add accounts in **Settings / Accounts**. You can change your own password in **Settings / My account**. Changing your password signs out your other sessions.
 
-Each member has a separate saved-model library, notes, collections, and download history. Passwords are changed from Settings; rotating a password signs out the account's other sessions.
+## Which role should I choose?
+
+| Role | Starting access |
+| --- | --- |
+| Viewer | Browse the library, search, and keep a personal saved list. |
+| Member | Same as viewer; plus download, move, and delete library copies; manage uploads; and use the enabled Weighthouse Hub. |
+| Admin | All permissions, including account, key, and server administration—including access to audit records. |
+
+Downloads from upstream sources populate the shared library. Uploading a model is personal. For someone who only needs to browse and queue downloads, start with a viewer and add `models:download` through a group.
 
 ## Saved models, notes, collections
 
-The heart on a Hub model saves it without downloading. Saved models can be organized into collections — a project shortlist, a target rig, etc. Notes are per-model threads: private to their author until shared with the other members of the installation.
+The heart on a provider hub model saves it without downloading. Saved models can be organized into collections — a project shortlist, a target rig, etc. Notes are per-model threads and are private to their author until shared with the other members of the Weighthouse instance.
 
 ## Uploads
 
-The Uploads workspace creates repositories under the signed-in account's name:
+The Uploads workspace creates repositories under the signed-in account's name. A local upload looks like this:
 
 ```text
 models/
@@ -23,12 +31,20 @@ models/
         ...
 ```
 
-Model files stay in the model mount, not in the metadata database.
+The metadata database keeps track of the files, while the files themselves live in model storage.
 
-Choose a model folder in the browser and the files are sent in bounded chunks. Interrupted uploads keep their progress and resume from the server's confirmed offset. Uploaded repositories are private by default; their owner can share them with every local account.
+Choose a model folder in the browser. Files are sent in chunks. An interrupted upload can resume from the server's confirmed offset.
 
-Upload paths are confined to repositories owned by the signed-in account. Deleting a repository verifies ownership and requires the exact repository name.
+Uploads start out private by default. Sharing an uploaded repository makes the repo visible to local accounts. Downloading files from a private repo still requires download access. Use **Uploads / Grants** for narrower access. Grant `repo:read` to see the repository and `repo:download` to retrieve its files. Use `repo:admin` and `repo:delete` only for people who should manage or remove that repository. Deletion requires confirmation of the repository name.
+
+## Groups
+
+An account has its role permissions, plus the permissions of every group it belongs to. Removing a membership takes away only what that group added. Check your effective permissions in Settings / My account. The [permissions matrix](rbac-matrix.md) lists role defaults and individual MCP tool requirements.
+
+`users:admin` opens Accounts and Access groups in Settings and gives access to the full account directory. Grant this only to trusted account administrators who should be able to change group membership and permissions. `keys:admin` opens Agent keys and allows managing keys across the instance. On its own, it gives the key manager just their own account in the directory. Existing keys still identify their owners.
+
+Use repository grants to share specific uploads. A grant applies only to its repository.
 
 ## Disabling accounts
 
-`ACCOUNTS_ENABLED=false` removes sign-in entirely and creates a single local compatibility identity. `ALLOW_ACCOUNTLESS=true` must also be set. Without accounts, everything is shared and unauthenticated, so this mode belongs on a trusted network.
+`ACCOUNTS_ENABLED=false` removes accounts and sign-in entirely and creates a single local compatibility identity. `ALLOW_ACCOUNTLESS=true` must also be set. Without accounts, everything is shared and unauthenticated, so only use this mode on a trusted network.

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { sortWatchRows, watchLocation } from '../src/watchQuery.ts'
+import { copyKey, sortWatchRows, watchLocation } from '../src/watchQuery.ts'
 
 const rows = [
   { repo_id: 'z/last', metadata: { pipeline_tag: 'text-generation' }, copy: { size_bytes: 300, parameter_count: 70, location: 'primary', storage_backend: 'filesystem' }, note_preview: { body: 'Zulu' }, checked_at: '2026-03-01', has_copy: true, update_available: true },
@@ -32,4 +32,12 @@ test('Watched State sorting distinguishes changed copies and uses latest check f
   assert.equal(sortWatchRows(rows, 'state', 'asc').at(-1).repo_id, 'z/last')
   assert.equal(watchLocation(null), '')
   assert.equal(watchLocation({ storage_backend: 's3', cached: false }), 'S3 only')
+})
+
+test('Library update badges and Watched rows distinguish copies of the same repo', () => {
+  const legacy = { repo_id: 'acme/tiny' }
+  const hf = { ...legacy, source: 'huggingface' }
+  const ms = { ...legacy, source: 'modelscope' }
+  assert.equal(copyKey(legacy), copyKey(hf))
+  assert.notEqual(copyKey(hf), copyKey(ms))
 })

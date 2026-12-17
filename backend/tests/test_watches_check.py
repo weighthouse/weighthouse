@@ -48,7 +48,7 @@ def test_check_now_reports_checked_and_unreachable(client, sign_in, monkeypatch)
     _seed_copy_watch(owner_id, "acme/steady", "base-1")
     _seed_copy_watch(owner_id, "acme/moving", "base-2")
 
-    def fetch(repo_id: str):
+    def fetch(repo_id: str, source: str):
         if repo_id == "acme/moving":
             raise RuntimeError("hub unreachable")
         return "base-1"  # steady: upstream agrees with the copy
@@ -70,7 +70,7 @@ def test_check_now_detects_drift_through_its_own_hands(client, sign_in, monkeypa
     owner_id = _owner_id(client)
     _seed_copy_watch(owner_id, "acme/behind", "base-1")
     monkeypatch.setattr(
-        main_module.watch_poller, "_fetch_upstream_sha", lambda repo_id: "base-2"
+        main_module.watch_poller, "_fetch_upstream_sha", lambda repo_id, source: "base-2"
     )
 
     response = client.post("/api/watches/check", headers={"X-CSRF-Token": sign_in})
@@ -104,7 +104,7 @@ def test_check_now_touches_only_the_callers_watches(client, sign_in, monkeypatch
 
     fetched: list[str] = []
 
-    def fetch(repo_id: str):
+    def fetch(repo_id: str, source: str):
         fetched.append(repo_id)
         return "base-1"
 

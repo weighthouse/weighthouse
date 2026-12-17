@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import struct
 from pathlib import Path
-from typing import Any
 
 GGUF_MAGIC = b"GGUF"
 # The general.* keys sit at the front of the kv block; a 4 MiB window

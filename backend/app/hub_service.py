@@ -12,24 +12,21 @@ from __future__ import annotations
 from typing import Any
 
 from .config import Settings
+from .providers import PROVIDERS
 from .providers.huggingface import (
     GGUF_MAX_HEADER_BYTES,
     GGUF_MAX_RANGE_BYTES,
     GGUF_RANGE_PATTERN,
-    HuggingFaceSource,
     parse_gguf_range,
     validate_gguf_filename,
 )
-from .providers.modelscope import ModelScopeSource
-from .sources import SOURCE_HUGGINGFACE, SOURCE_MODELSCOPE, SourceRegistry, build_sources
+from .sources import SourceConfigError, SourceRegistry, build_sources
 
 __all__ = [
     "GGUF_MAX_HEADER_BYTES",
     "GGUF_MAX_RANGE_BYTES",
     "GGUF_RANGE_PATTERN",
     "HubService",
-    "HuggingFaceSource",
-    "ModelScopeSource",
     "parse_gguf_range",
     "validate_gguf_filename",
 ]
@@ -41,25 +38,23 @@ class HubService:
         self.sources = sources or build_sources(settings)
         self._adapters: dict[str, Any] = {}
         for profile in self.sources.enabled_sources():
-            if profile.provider == SOURCE_HUGGINGFACE:
-                self._adapters[profile.id] = HuggingFaceSource(settings, profile=profile)
-            elif profile.provider == SOURCE_MODELSCOPE:
-                self._adapters[profile.id] = ModelScopeSource(settings, profile)
+            spec = PROVIDERS.get(profile.provider)
+            if spec is None:
+                raise SourceConfigError(
+                    f"Unknown provider {profile.provider!r} for source {profile.id!r}."
+                )
+            self._adapters[profile.id] = spec.upstream(settings, profile)
 
     @property
-    def primary_id(self) -> str:
+    def primary_id(self) -> str | None:
         return self.sources.primary_id
 
     def adapter_for(self, source: str | None = None) -> Any:
         profile = self.sources.resolve(source)
         adapter = self._adapters.get(profile.id)
         if adapter is None:
-            raise ValueError(f"Source {profile.id!r} is enabled but has no adapter.")
+            raise SourceConfigError(f"Source {profile.id!r} is enabled but has no adapter.")
         return adapter
-
-    @staticmethod
-    def serialize_model(info: Any) -> dict[str, Any]:
-        return HuggingFaceSource.serialize_model(info)
 
     def search_models(self, *args: Any, source: str | None = None, **kwargs: Any) -> list[dict[str, Any]]:
         return self.adapter_for(source).search_models(*args, **kwargs)

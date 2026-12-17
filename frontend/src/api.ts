@@ -3,7 +3,9 @@ import type {
   AgentKeyCreated,
   AgentKeyEvent,
   AgentKeyList,
+  AuditEvent,
   AuthStatus,
+  ServerStatus,
   Collection,
   DownloadJob,
   DownloadMode,
@@ -17,12 +19,11 @@ import type {
   LocalCardSnapshot,
   MoveResult,
   OwnedRepository,
-  RuntimeJob,
-  RuntimeTarget,
   SavedModel,
   StorageLocationInfo,
   User,
   VerifyReport,
+  GroupRecord,
   WatchList,
   WatchRecord,
 } from './types'
@@ -80,7 +81,54 @@ export const api = {
       csrfToken = null
     }),
   users: () => request<{ items: User[] }>('/api/users'),
-  createUser: (payload: { username: string; display_name: string; password: string }) =>
+  meAtoms: () =>
+    request<{ role: string; atoms: string[]; groups: { id: string; name: string }[] }>('/api/me/atoms'),
+  atoms: () => request<{ items: string[] }>('/api/admin/atoms'),
+  groups: () => request<{ items: GroupRecord[] }>('/api/admin/groups'),
+  createGroup: (payload: { name: string; description: string; atoms: string[] }) =>
+    request<GroupRecord>('/api/admin/groups', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateGroup: (id: string, payload: { name: string; description: string; atoms: string[] }) =>
+    request<GroupRecord>(`/api/admin/groups/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteGroup: (id: string) =>
+    request(`/api/admin/groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  addGroupMember: (id: string, userId: string) =>
+    request(`/api/admin/groups/${encodeURIComponent(id)}/members`, {
+      method: 'POST',
+      body: JSON.stringify({ user_id: userId }),
+    }),
+  removeGroupMember: (id: string, userId: string) =>
+    request(`/api/admin/groups/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+    }),
+  groupsMinimal: () => request<{ items: { id: string; name: string; origin: 'local' | 'idp' }[] }>('/api/groups'),
+  repoGrants: (repoId: string) =>
+    request<{
+      items: {
+        principal_type: 'user' | 'group'
+        principal_id: string
+        principal_name: string
+        atom: string
+        granted_by: string | null
+        created_at: string
+      }[]
+    }>(`/api/uploads/repositories/grants?repo_id=${encodeURIComponent(repoId)}`),
+  setRepoGrants: (repoId: string, payload: { principal_type: 'user' | 'group'; principal_id: string; atoms: string[] }) =>
+    request<{ added: number }>(`/api/uploads/repositories/grants?repo_id=${encodeURIComponent(repoId)}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  revokeRepoGrant: (repoId: string, principalType: 'user' | 'group', principalId: string, atom: string) =>
+    request(
+      `/api/uploads/repositories/grants?repo_id=${encodeURIComponent(repoId)}&principal_type=${principalType}&principal_id=${encodeURIComponent(principalId)}&atom=${encodeURIComponent(atom)}`,
+      { method: 'DELETE' },
+    ),
+  createUser: (payload: { username: string; display_name: string; password: string; role?: 'member' | 'viewer' }) =>
     request<User>('/api/users', { method: 'POST', body: JSON.stringify(payload) }),
   agentKeys: () => request<AgentKeyList>('/api/agent-keys'),
   createAgentKey: (payload: { name: string; scopes: string[]; user_id?: string }) =>
@@ -127,6 +175,8 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+  serverStatus: () => request<ServerStatus>('/api/admin/status'),
+  auditEvents: () => request<{ items: AuditEvent[] }>('/api/admin/audit-events?limit=25'),
   health: () => request<Health>('/api/health'),
   searchModels: (params: URLSearchParams) =>
     request<{ items: HubModel[]; count: number }>(`/api/hub/models?${params.toString()}`),
@@ -305,26 +355,6 @@ export const api = {
     request<VerifyReport>(
       `/api/local-models/${repoPath(repoId)}/verify${source ? `?source=${encodeURIComponent(source)}` : ''}`,
     ),
-  runtimeTargets: () => request<{ items: RuntimeTarget[] }>('/api/runtimes'),
-  runtimeJobs: (limit = 100) =>
-    request<{ items: RuntimeJob[]; active: number }>(
-      `/api/runtime-jobs?limit=${encodeURIComponent(limit)}`,
-    ),
-  runtimeJob: (jobId: string) =>
-    request<RuntimeJob>(`/api/runtime-jobs/${encodeURIComponent(jobId)}`),
-  loadRuntime: (
-    targetId: string,
-    payload: {
-      repo_id: string
-      runtime_model_name?: string
-      source_file?: string
-      source?: string
-    },
-  ) =>
-    request<RuntimeJob>(`/api/runtimes/${encodeURIComponent(targetId)}/load`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
   collections: () => request<{ items: Collection[] }>('/api/collections'),
   createCollection: (payload: { name: string; description?: string }) =>
     request<Collection>('/api/collections', {
@@ -345,7 +375,7 @@ export const api = {
   },
   saveModel: (payload: {
     repo_id: string
-    source?: string
+    source: string | undefined
     note?: string
     collection_ids?: string[]
     metadata?: Record<string, unknown>

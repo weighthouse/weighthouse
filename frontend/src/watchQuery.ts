@@ -1,5 +1,9 @@
 import type { WatchRecord } from './types'
 
+export function copyKey(row: { source?: string; repo_id: string }): string {
+  return `${row.source ?? 'huggingface'}:${row.repo_id}`
+}
+
 export const WATCH_SORTS = ['name', 'kind', 'size', 'params', 'location', 'state', 'note', 'checked'] as const
 export type WatchSort = (typeof WATCH_SORTS)[number]
 

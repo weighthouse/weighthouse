@@ -1,5 +1,34 @@
 # Changelog
 
+## [2.2.0] — 2026-12-16
+
+See [Upgrading](docs/upgrading.md) before updating a shared installation. If you have an existing flat model directory from previous versions migrating it is optional and cosmetic; it can safely stay where it is if you prefer.
+
+### Added
+
+- [Weighthouse Hub](docs/hub.md) serves the stored library through a subset of Hugging Face and ModelScope routes, including HTTP Range requests. Enable it with `HUB_ENABLED=true`. Clients get the current stored copy. Weighthouse Hub doesn't yet enforce a requested revision or fetch a missing model.
+- A [closed library](docs/sources.md#running-without-an-upstream-the-closed-library) can start with all upstream model sources disabled, supporting air-gapped deployments.
+- [Access groups and repository grants](docs/accounts.md) add permissions to role defaults and let owners share individual uploads. The [permissions matrix](docs/rbac-matrix.md) is generated from the application and checked by tests.
+- The optional [audit log](docs/enterprise.md#the-audit-log) records authorization decisions in a hash chain. Retention preserves a checkpoint. A verifier checks the retained chain. Optional JSON lines on stdout include the acting identity, client IP and request ID for external collection.
+- [Ten agent skills](SKILLS.md) cover research, inventory, library and integrity reviews, update briefings, storage and cleanup proposals, downloads, selective updates and moves. MCP supports explicit source selection for new downloads and existing copies.
+- [Network requirements](docs/network.md), [security review guidance](docs/security.md) and [upgrade instructions](docs/upgrading.md) are available separately.
+
+### Changed
+
+- Settings has separate panels for personal preferences, server status and administration. `users:admin` opens Accounts, Access groups, and the user directory. `keys:admin` opens Agent keys independently.
+- Role and group permissions add up across the API, Weighthouse Hub, and MCP. Viewers can browse, search and manage saved lists. Agent keys use their own scopes. Check any automation that relied on an owner's administrator role.
+- Upload visibility and file access are checked separately. Asking for upstream updates to an uploaded repository returns 409.
+- Key history distinguishes tool failures from denials. Audit records identify the acting key on Weighthouse Hub and MCP requests. Synchronous MCP work runs off the event loop.
+- The application no longer serves `/openapi.json`.
+
+### Fixed
+
+- A selective update that leaves tracked changes outstanding keeps the copy **Partially updated** and visible in **Needs attention**. The manifest records both the previous and target revisions, instead of claiming one (incorrect) SHA for what's really a mixed copy.
+- Tracked updates follow the existing copy's location, including older directory layouts. S3 writes separate sources and retains support for reading legacy objects.
+- Source profiles route metadata, credentials, and download workers through the selected provider. Notes, saved edits, model cards, and watch status distinguish copies with the same name.
+- Compose forwards Weighthouse Hub, audit and Xet configuration. The frontend pins Vite 8.3.7.
+- PostgreSQL tests expanded to cover permissions, agent attribution and audit integrity.
+
 ## [2.1.0] — 2026-12-11
 
 ### Added
@@ -8,7 +37,7 @@
 - The library list can be filtered by source.
 - The model page links copies of the same repository stored from other sources, and the Explore download path notes when you've already downloaded the repository from another source.
 - Storage now nests repositories under their source (`models/huggingface/...`, `models/modelscope/...`, `models/user-upload/...`). Flat layouts keep working; the indexer reads both layouts.
-- A one-shot migration tool nests pre-existing flat model copies into the per-source layout (`python -m app.layout_migration`). Settings pane has a warning banner about the pre-2.1.0 layout for administrators that disappears once they've migrated. The migration tool supports a non-destructive ``--dry-run` option.
+- A one-shot migration tool nests pre-existing flat model copies into the per-source layout (`python -m app.layout_migration`). Settings pane has a warning banner about the pre-2.1.0 layout for administrators that disappears once they've migrated. The migration tool supports a non-destructive `--dry-run` option.
 
 ### Changed
 

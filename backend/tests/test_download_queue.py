@@ -9,7 +9,6 @@ actually calls, including per-user access control.
 from __future__ import annotations
 
 import time
-from pathlib import Path
 
 import pytest
 
@@ -642,10 +641,7 @@ def test_queue_control_routes(client, booted_app, monkeypatch):
     monkeypatch.setattr(module.downloads, "_run", lambda job_id: None)
     users = module.database.list_users()
     admin_id = next(u["id"] for u in users if u["role"] == "admin")
-    member_id = next(u["id"] for u in users if u["role"] == "member")
     headers = {"X-CSRF-Token": booted_app["csrf"]}
-    member = booted_app["member_client"]
-    member_csrf = {"X-CSRF-Token": booted_app["member_csrf"]}
 
     queued = _seed_route_download(booted_app, "acme/q", admin_id, "queued")
     failed = _seed_route_download(booted_app, "acme/f", admin_id, "failed", error="boom")

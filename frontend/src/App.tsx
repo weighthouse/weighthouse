@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useScrollMemory } from './useScrollMemory'
 import {
   AlertCircle,
@@ -12,10 +12,8 @@ import {
   CircleX,
   Clock3,
   Cloud,
-  Download,
   Filter,
   HardDrive,
-  KeyRound,
   LayoutGrid,
   List,
   ListFilter,
@@ -26,7 +24,6 @@ import {
   RefreshCw,
   RotateCw,
   Search,
-  Server,
   SlidersHorizontal,
   X,
 } from 'lucide-react'
@@ -39,6 +36,7 @@ import {
   useSearchParams,
 } from 'react-router-dom'
 import { api } from './api'
+import { copyKey } from './watchQuery'
 import { downloadErrorSummary, downloadErrorText, sortDownloads } from './downloadPresentation'
 import { BRAND } from './brand.ts'
 import {
@@ -77,7 +75,8 @@ import {
   type SavedView,
   type UserPreferences,
 } from './libraryQuery.ts'
-import { AccountAdmin, AgentKeysAdmin, AuthScreen, SavedPage, UploadsPage } from './components/AccountPages'
+import { AuthScreen, SavedPage, UploadsPage } from './components/AccountPages'
+import { SettingsPage } from './components/SettingsPage'
 import { BrandMark } from './components/BrandMarks'
 import { ModelPage } from './components/ModelPage'
 import { LibraryRail } from './components/LibraryRail'
@@ -105,8 +104,6 @@ import type {
   HubModel,
   LibraryFacets,
   LocalModel,
-  RuntimeJob,
-  RuntimeTarget,
   User,
   WatchList,
   WatchRecord,
@@ -205,11 +202,9 @@ const PAGE_SORT_LABELS: Record<HubPageSort, string> = {
 function ModelsPage({
   onToast,
   refreshDownloads,
-  user,
 }: {
   onToast: ToastHandler
   refreshDownloads: () => void
-  user: User
 }) {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
@@ -722,7 +717,7 @@ function ModelsPage({
   )
 }
 
-function LocalPage({ onToast, user }: { onToast: ToastHandler; user: User }) {
+function LocalPage({ onToast }: { onToast: ToastHandler }) {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const [health, setHealth] = useState<Health | null>(null)
@@ -773,7 +768,7 @@ function LocalPage({ onToast, user }: { onToast: ToastHandler; user: User }) {
         if (watchPayload) {
           const next: Record<string, boolean> = {}
           for (const record of watchPayload.items as WatchRecord[]) {
-            if (record.update_available) next[record.repo_id] = true
+            if (record.update_available) next[copyKey(record)] = true
           }
           setDrift(next)
         }
@@ -1159,11 +1154,11 @@ function LocalPage({ onToast, user }: { onToast: ToastHandler; user: User }) {
                           {!isCollapsed &&
                             members.map((model) => (
                               <LocalModelRow
-                                key={model.repo_id}
+                                key={copyKey(model)}
                                 model={model}
                                 onOpen={openModel}
                                 visible={visibleLocalColumns}
-                                updateAvailable={drift[model.repo_id]}
+                                updateAvailable={drift[copyKey(model)]}
                                 underFamily
                               />
                             ))}
@@ -1172,11 +1167,11 @@ function LocalPage({ onToast, user }: { onToast: ToastHandler; user: User }) {
                     })
                   : shownModels.map((model) => (
                       <LocalModelRow
-                        key={model.repo_id}
+                        key={copyKey(model)}
                         model={model}
                         onOpen={openModel}
                         visible={visibleLocalColumns}
-                        updateAvailable={drift[model.repo_id]}
+                        updateAvailable={drift[copyKey(model)]}
                       />
                     ))}
               </div>
@@ -1206,7 +1201,7 @@ function LocalPage({ onToast, user }: { onToast: ToastHandler; user: User }) {
                       {!isCollapsed && (
                         <div className="matrix-grid">
                           {members.map((model) => (
-                            <LocalMatrixCard key={model.repo_id} model={model} onOpen={openModel} updateAvailable={drift[model.repo_id]} />
+                            <LocalMatrixCard key={copyKey(model)} model={model} onOpen={openModel} updateAvailable={drift[copyKey(model)]} />
                           ))}
                         </div>
                       )}
@@ -1217,7 +1212,7 @@ function LocalPage({ onToast, user }: { onToast: ToastHandler; user: User }) {
             ) : (
               <div className="matrix-grid">
                 {shownModels.map((model) => (
-                  <LocalMatrixCard key={model.repo_id} model={model} onOpen={openModel} updateAvailable={drift[model.repo_id]} />
+                  <LocalMatrixCard key={copyKey(model)} model={model} onOpen={openModel} updateAvailable={drift[copyKey(model)]} />
                 ))}
               </div>
             )}
@@ -1477,12 +1472,10 @@ function DownloadsPage({
   jobs,
   onToast,
   refreshDownloads,
-  user,
 }: {
   jobs: DownloadJob[]
   onToast: ToastHandler
   refreshDownloads: () => void
-  user: User
 }) {
   const [cancelling, setCancelling] = useState<string | null>(null)
   const [busyKey, setBusyKey] = useState<string | null>(null)
@@ -1732,556 +1725,6 @@ function DownloadsPage({
   )
 }
 
-const runtimeActiveStatuses = ['queued', 'preparing', 'transferring', 'loading']
-
-function RuntimesPage() {
-  const [targets, setTargets] = useState<RuntimeTarget[]>([])
-  const [jobs, setJobs] = useState<RuntimeJob[]>([])
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
-
-  const load = useCallback(() => {
-    setError('')
-    Promise.all([api.runtimeTargets(), api.runtimeJobs()])
-      .then(([targetPayload, jobPayload]) => {
-        setTargets(targetPayload.items)
-        setJobs(jobPayload.items)
-      })
-      .catch((reason) => {
-        const message = reason instanceof Error ? reason.message : 'Unable to read runtime targets.'
-        setError(message)
-      })
-      .finally(() => setLoading(false))
-  }, [])
-
-  useEffect(() => {
-    load()
-    const timer = window.setInterval(load, 2000)
-    return () => window.clearInterval(timer)
-  }, [load])
-
-  return (
-    <div className="standard-page runtimes-page">
-      <div className="page-heading">
-        <div>
-          <span className="eyebrow">Network inference destinations</span>
-          <h1>Runtimes</h1>
-          <p>Send cached models to destinations configured on this server.</p>
-        </div>
-        <button type="button" className="secondary-button" onClick={load} disabled={loading}>
-          {loading ? <LoaderCircle size={16} className="spin" /> : <RefreshCw size={16} />}
-          Refresh
-        </button>
-      </div>
-
-      {error && <div className="inline-error">{error}</div>}
-
-      <section className="runtime-target-grid">
-        {targets.map((target) => (
-          <article key={target.id} className="runtime-target-card">
-            <div className={`runtime-kind-icon ${target.kind}`}>
-              {target.kind === 'ollama' ? <Cloud size={20} /> : <Server size={20} />}
-            </div>
-            <div>
-              <span>{target.kind === 'ollama' ? 'Ollama' : 'vLLM agent'}</span>
-              <h2>{target.name}</h2>
-              <code>{target.base_url}</code>
-              <p>
-                {target.transfer_mode === 'blob-upload'
-                  ? `Model blobs transfer over the LAN, keep alive ${target.keep_alive || '5m'}`
-                  : `Shared model root ${target.remote_model_root}`}
-              </p>
-            </div>
-            <span className="status-pill ok"><Check size={13} /> Configured</span>
-          </article>
-        ))}
-        {!loading && targets.length === 0 && (
-          <div className="empty-state spacious runtime-empty">
-            <Server size={34} />
-            <h2>No destinations configured</h2>
-            <p>This server has no send-to destinations.</p>
-          </div>
-        )}
-      </section>
-
-      <section className="runtime-history">
-        <div className="section-heading-line">
-          <div>
-            <h2>Runtime jobs</h2>
-          </div>
-          <span>{jobs.filter((job) => runtimeActiveStatuses.includes(job.status)).length} active</span>
-        </div>
-        <div className="download-list">
-          {jobs.map((job) => (
-            <article key={job.id} className="runtime-job-row">
-              <div className={`runtime-state-icon ${job.status}`}>
-                {job.status === 'failed'
-                  ? <AlertCircle size={18} />
-                  : job.status === 'ready'
-                    ? <Check size={18} />
-                    : <Server size={18} />}
-              </div>
-              <div className="runtime-job-main">
-                <div className="runtime-job-heading">
-                  <div>
-                    <h3>{job.runtime_model_name}</h3>
-                    <span>{job.repo_id} → {job.target_name}</span>
-                  </div>
-                  <strong className={`job-status ${job.status}`}>{job.status}</strong>
-                </div>
-                <p>{job.error || job.message}</p>
-                {runtimeActiveStatuses.includes(job.status) && (
-                  <>
-                    <div className="job-progress">
-                      <span style={{ width: `${job.progress}%` }} />
-                    </div>
-                    <div className="download-stats">
-                      <span>{job.progress.toFixed(0)}%</span>
-                      {job.target_kind === 'ollama' && job.total_bytes > 0 && (
-                        <span>{formatBytes(job.processed_bytes)} of {formatBytes(job.total_bytes)}</span>
-                      )}
-                      <span>Updated {relativeTime(job.updated_at)}</span>
-                    </div>
-                  </>
-                )}
-                {!runtimeActiveStatuses.includes(job.status) && (
-                  <div className="download-stats">
-                    <span>{job.target_kind}</span>
-                    <span>Finished {relativeTime(job.completed_at || job.updated_at)}</span>
-                    {job.source_file && <code>{job.source_file}</code>}
-                  </div>
-                )}
-              </div>
-            </article>
-          ))}
-          {!loading && jobs.length === 0 && (
-            <div className="empty-compact">Load a model from its local-library page to create the first runtime job.</div>
-          )}
-        </div>
-      </section>
-    </div>
-  )
-}
-
-const SETTINGS_SECTIONS = [
-  { id: 'prefs', label: 'Preferences' },
-  { id: 'views', label: 'Library views & groups' },
-  { id: 'storage', label: 'Storage' },
-  { id: 'hf', label: 'Hub access' },
-  { id: 'accounts', label: 'Accounts' },
-  { id: 'keys', label: 'Agent keys', adminOnly: true },
-] as const
-
-function SettingRow({
-  k,
-  v,
-  act,
-}: {
-  k: ReactNode
-  v: ReactNode
-  act?: ReactNode
-}) {
-  return (
-    <div className="sr">
-      <span className="k">{k}</span>
-      <span className="v">{v}</span>
-      <span className="act">{act}</span>
-    </div>
-  )
-}
-
-function SettingsPage({
-  user,
-  onToast,
-}: {
-  user: User
-  onToast: ToastHandler
-}) {
-  const isAdmin = user.role === 'admin'
-  const [health, setHealth] = useState<Health | null>(null)
-  const [preferences, setPreferences] = useState<UserPreferences>({})
-  const [active, setActive] = useState<string>('prefs')
-  const [users, setUsers] = useState<User[]>([])
-  const [keysCount, setKeysCount] = useState<number | null>(null)
-  const density = densityOf(preferences)
-  const families = familiesOf(preferences)
-  const views = savedViewsOf(preferences)
-  const groups = savedGroupsOf(preferences)
-
-  const loadHealth = useCallback(() => {
-    api.health().then(setHealth).catch(() => undefined)
-  }, [])
-
-  // One users list serves both the Accounts section and the mint form's
-  // User select, so a freshly created member is mintable in the same
-  // visit.
-  const loadUsers = useCallback(() => {
-    api.users().then((payload) => setUsers(payload.items)).catch(() => undefined)
-  }, [])
-
-  const settingsPrefsRef = useRef(preferences)
-  useEffect(() => {
-    settingsPrefsRef.current = preferences
-  }, [preferences])
-
-  useEffect(() => {
-    loadHealth()
-    loadUsers()
-    api
-      .preferences()
-      .then((payload) => setPreferences(payload.preferences))
-      .catch(() => undefined)
-  }, [loadHealth, loadUsers])
-
-  // Scrollspy: the nav follows the section whose top has passed the
-  // reading line, without fighting the user's own clicks.
-  useEffect(() => {
-    let frame = 0
-    const onScroll = () => {
-      window.cancelAnimationFrame(frame)
-      frame = window.requestAnimationFrame(() => {
-        let current: string = SETTINGS_SECTIONS[0].id
-        for (const section of SETTINGS_SECTIONS) {
-          const el = document.getElementById(section.id)
-          if (el && el.getBoundingClientRect().top <= 120) current = section.id
-        }
-        setActive(current)
-      })
-    }
-    window.addEventListener('scroll', onScroll, { passive: true })
-    onScroll()
-    return () => {
-      window.removeEventListener('scroll', onScroll)
-      window.cancelAnimationFrame(frame)
-    }
-  }, [])
-
-  function jumpTo(id: string) {
-    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    setActive(id)
-  }
-
-  async function persist(next: UserPreferences, failure: string) {
-    const previous = settingsPrefsRef.current
-    settingsPrefsRef.current = next
-    setPreferences(next)
-    try {
-      const stored = await api.savePreferences(next)
-      settingsPrefsRef.current = stored.preferences
-      setPreferences(stored.preferences)
-    } catch (reason) {
-      settingsPrefsRef.current = previous
-      setPreferences(previous)
-      onToast(reason instanceof Error ? reason.message : failure, 'error')
-    }
-  }
-
-  const storageAttention = useMemo(() => {
-    if (!health) return 0
-    let n = 0
-    if (!health.storage.writable) n += 1
-    if (health.object_storage.enabled && !health.object_storage.connected) n += 1
-    return n
-  }, [health])
-
-  const sectionCounts: Record<string, number | null> = {
-    storage: storageAttention,
-    accounts: users.length || null,
-    keys: keysCount,
-  }
-
-  return (
-    <div className="settings-layout">
-      {isAdmin && health?.layout_migration_pending && (
-        <div className="migration-banner" role="alert">
-          <AlertCircle size={16} aria-hidden="true" />
-          <span>
-            Storage layout migration pending — the library still has the
-            pre-2.1.0 flat structure. See docs/sources.md for how to run the
-            migration against your deployment.
-          </span>
-        </div>
-      )}
-      <nav className="settings-nav" aria-label="Settings sections">
-        {SETTINGS_SECTIONS.filter((s) => !('adminOnly' in s && s.adminOnly) || user.role === 'admin').map((s) => (
-          <a
-            key={s.id}
-            href={`#${s.id}`}
-            className={active === s.id ? 'active' : ''}
-            aria-current={active === s.id ? 'true' : undefined}
-            onClick={(event) => {
-              event.preventDefault()
-              jumpTo(s.id)
-            }}
-          >
-            {s.label}
-            {sectionCounts[s.id] ? <span className="n">{sectionCounts[s.id]}</span> : null}
-          </a>
-        ))}
-      </nav>
-
-      <section className="settings-content">
-        <div className="page-heading">
-          <h1>Settings</h1>
-        </div>
-
-        <div className="settings-section" id="prefs">
-          <div className="s-head">
-            <h2>Your preferences</h2>
-          </div>
-          <div className="settings-rows">
-            <SettingRow
-              k="Library display"
-              v={
-                <span className="density-toggle" role="group" aria-label="Display density">
-                  <button
-                    type="button"
-                    className={density === 'cards' ? 'on' : ''}
-                    aria-pressed={density === 'cards'}
-                    onClick={() => persist(withDensity(settingsPrefsRef.current, 'cards'), 'Could not save the display preference.')}
-                  >
-                    Cards
-                  </button>
-                  <button
-                    type="button"
-                    className={density === 'rows' ? 'on' : ''}
-                    aria-pressed={density === 'rows'}
-                    onClick={() => persist(withDensity(settingsPrefsRef.current, 'rows'), 'Could not save the display preference.')}
-                  >
-                    Rows
-                  </button>
-                </span>
-              }
-            />
-            <SettingRow
-              k="Group by publisher"
-              v={
-                <span className="density-toggle" role="group" aria-label="Publisher families">
-                  <button
-                    type="button"
-                    className={!families ? 'on' : ''}
-                    aria-pressed={!families}
-                    onClick={() => persist(withFamilies(settingsPrefsRef.current, false), 'Could not save the display preference.')}
-                  >
-                    Flat
-                  </button>
-                  <button
-                    type="button"
-                    className={families ? 'on' : ''}
-                    aria-pressed={families}
-                    onClick={() => persist(withFamilies(settingsPrefsRef.current, true), 'Could not save the display preference.')}
-                  >
-                    Families
-                  </button>
-                </span>
-              }
-            />
-          </div>
-        </div>
-
-        <div className="settings-section" id="views">
-          <div className="s-head">
-            <h2>Library views &amp; groups</h2>
-          </div>
-          {views.length === 0 && groups.length === 0 ? (
-            <p className="s-desc">None saved yet. Save one from the Library toolbar.</p>
-          ) : (
-            <div className="settings-rows">
-              {views.map((view) => (
-                <SettingRow
-                  key={view.id}
-                  k={<>View / <strong>{view.name}</strong></>}
-                  v={<span className="mono">{view.query}</span>}
-                  act={
-                    <button
-                      type="button"
-                      className="secondary-button compact danger"
-                      onClick={() => {
-                        if (!window.confirm(`Delete the view "${view.name}"?`)) return
-                        persist(withoutView(settingsPrefsRef.current, view.id), 'Could not delete the view.')
-                      }}
-                    >
-                      <X size={13} /> Remove
-                    </button>
-                  }
-                />
-              ))}
-              {groups.map((group) => (
-                <SettingRow
-                  key={group.name}
-                  k={<>Group / <strong>{group.name}</strong></>}
-                  v={
-                    <span className="mono">
-                      {group.repo_ids.length} model{group.repo_ids.length === 1 ? '' : 's'}
-                    </span>
-                  }
-                  act={
-                    <button
-                      type="button"
-                      className="secondary-button compact danger"
-                      onClick={() => {
-                        if (!window.confirm(`Delete the group "${group.name}"? The model copies stay in the library.`)) return
-                        persist(withoutGroup(preferences, group.name), 'Could not delete the group.')
-                      }}
-                    >
-                      <X size={13} /> Remove
-                    </button>
-                  }
-                />
-              ))}
-            </div>
-          )}
-        </div>
-
-        <div className="settings-section" id="storage">
-          <div className="s-head">
-            <h2>Storage</h2>
-            {storageAttention > 0 && (
-              <span className="state attn">
-                <AlertCircle size={13} aria-hidden="true" />
-                {storageAttention} item{storageAttention === 1 ? '' : 's'} need{storageAttention === 1 ? 's' : ''} attention
-              </span>
-            )}
-          </div>
-          <div className="settings-rows">
-            <SettingRow
-              k="Cache path"
-              v={health ? <code>{health.storage.path}</code> : 'Reading…'}
-            />
-            <SettingRow
-              k="Write access"
-              v={
-                health ? (
-                  health.storage.writable ? (
-                    <span className="state ok"><Check size={13} aria-hidden="true" />Writable</span>
-                  ) : (
-                    <span className="state bad">
-                      <AlertCircle size={13} aria-hidden="true" />Not writable
-                    </span>
-                  )
-                ) : (
-                  'Reading…'
-                )
-              }
-              act={
-                <button type="button" className="secondary-button compact" onClick={loadHealth}>
-                  <RefreshCw size={13} /> Re-check
-                </button>
-              }
-            />
-            <SettingRow
-              k="Free space"
-              v={
-                health
-                  ? `${formatBytes(health.storage.free_bytes)} of ${formatBytes(health.storage.total_bytes)}`
-                  : 'Reading…'
-              }
-            />
-            <SettingRow
-              k="Metadata database"
-              v={health ? (health.database_backend === 'postgresql' ? 'PostgreSQL' : 'SQLite') : 'Reading…'}
-            />
-            {health?.library_db?.legacy_file && (
-              <SettingRow
-                k="Library backup present"
-                v={
-                  <>
-                    This library was migrated from <code>{health.library_db.legacy_file}</code>{' '}
-                    (last written{' '}
-                    {health.library_db.legacy_mtime
-                      ? new Date(health.library_db.legacy_mtime * 1000).toLocaleDateString(undefined, {
-                          year: 'numeric',
-                          month: 'short',
-                          day: 'numeric',
-                        })
-                      : 'unknown'}
-                    , {health.library_db.legacy_bytes != null ? formatBytes(health.library_db.legacy_bytes) : 'unknown size'}
-                    ). The original file is kept intact as a backup, feel free to delete it whenever you're ready.
-                  </>
-                }
-              />
-            )}
-            {health?.object_storage.enabled && (
-              <>
-                <SettingRow
-                  k="S3 location"
-                  v={
-                    <code>
-                      s3://{health.object_storage.bucket}/{health.object_storage.prefix || ''}
-                    </code>
-                  }
-                  act={
-                    health.object_storage.connected ? (
-                      <span className="state ok"><Check size={13} aria-hidden="true" />Connected</span>
-                    ) : (
-                      <span className="state bad">
-                        <AlertCircle size={13} aria-hidden="true" />
-                        {health.object_storage.error || 'Unavailable'}
-                      </span>
-                    )
-                  }
-                />
-              </>
-            )}
-          </div>
-        </div>
-
-        <div className="settings-section" id="hf">
-          <div className="s-head">
-            <h2>Hub access</h2>
-          </div>
-          <div className="settings-rows">
-            {!health && <SettingRow k="Sources" v="Reading…" />}
-            {health && (health.sources ?? []).map((profile) => (
-              <SettingRow
-                key={profile.id}
-                k={(
-                  <>
-                    {profile.display_name}
-                    {profile.primary ? ' · primary' : ''}
-                    {!profile.enabled ? ' · disabled' : ''}
-                  </>
-                )}
-                v={
-                  <>
-                    <code>{profile.endpoint ?? 'auto-detect'}</code>
-                    {'  '}
-                    {profile.token_configured ? (
-                      <span className="state ok"><Check size={13} aria-hidden="true" />Token configured</span>
-                    ) : (
-                      <span className="state bad">
-                        <AlertCircle size={13} aria-hidden="true" />No token
-                      </span>
-                    )}
-                  </>
-                }
-              />
-            ))}
-          </div>
-        </div>
-
-        <AccountAdmin user={user} users={users} onUsersChanged={loadUsers} onToast={onToast} />
-        {user.role === 'admin' && (
-          <AgentKeysAdmin user={user} users={users} onToast={onToast} onCount={setKeysCount} />
-        )}
-
-        <div className="runtime-line">
-          <span>
-            {BRAND.displayName} {health?.version || '1.0.0'}
-          </span>
-          <span className="sep">/</span>
-          <span>
-            Copyright 2026{' '}
-            <a href="https://toks.love" target="_blank" rel="noreferrer" className="quiet-link">
-              toks.love
-            </a>
-          </span>
-        </div>
-      </section>
-    </div>
-  )
-}
-
 function Application({
   authStatus,
   onAuthChange,
@@ -2367,7 +1810,7 @@ function Application({
         <Route
           path="/models"
         element={
-          <ModelsPage onToast={showToast} refreshDownloads={refreshDownloads} user={user} />
+          <ModelsPage onToast={showToast} refreshDownloads={refreshDownloads} />
         }
         />
         <Route
@@ -2377,14 +1820,13 @@ function Application({
               onQueued={refreshDownloads}
               onChanged={refreshDownloads}
               onToast={showToast}
-              canManageRuntimes={user.role === 'admin'}
               user={user}
               jobs={jobs}
             />
           }
         />
-        <Route path="/local" element={<LocalPage onToast={showToast} user={user} />} />
-        <Route path="/saved" element={<SavedPage onToast={showToast} user={user} />} />
+        <Route path="/local" element={<LocalPage onToast={showToast} />} />
+        <Route path="/saved" element={<SavedPage onToast={showToast} />} />
         <Route path="/watched" element={<WatchedPage onToast={showToast} />} />
         <Route path="/uploads" element={<UploadsPage user={user} onToast={showToast} />} />
         <Route
@@ -2394,19 +1836,10 @@ function Application({
               jobs={jobs}
               onToast={showToast}
               refreshDownloads={refreshDownloads}
-              user={user}
             />
           }
         />
-        <Route
-          path="/runtimes"
-          element={
-            user.role === 'admin'
-              ? <RuntimesPage />
-              : <Navigate to="/local" replace />
-          }
-        />
-        <Route path="/settings" element={<SettingsPage user={user} onToast={showToast} />} />
+        <Route path="/settings/:panel?" element={<SettingsPage accountsEnabled={authStatus.accounts_enabled} user={user} onToast={showToast} />} />
         <Route path="*" element={<Navigate to="/models" replace />} />
       </Routes>
       {toast && (

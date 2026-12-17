@@ -6,6 +6,8 @@ whitelist; nothing user-controlled reaches the SQL as text.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from fastapi import HTTPException
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 WATCH_METADATA_FIELDS = ("author", "pipeline_tag", "library_name", "license")
@@ -94,7 +95,7 @@ def build_watch_payload(
     watch with a copy, the copy's revision is the baseline; for a
     copy-less watch it is the revision last acknowledged. Drift is
     what the poller recorded in ``changed_at``; where the poller has
-    never run (fresh list, no check yet), nothing is claimed.
+    never run, only a known partial update needs attention.
     """
     has_copy = bool(copy)
     baseline = ((copy or {}).get("sha") or "").strip() if has_copy else (
@@ -102,7 +103,8 @@ def build_watch_payload(
     )
     baseline = baseline or None
     upstream = str(row.get("upstream_sha") or "").strip() or None
-    update_available = bool(
+    partial_update = bool((copy or {}).get("partial_update"))
+    update_available = partial_update or bool(
         upstream and row.get("changed_at") and (not baseline or baseline != upstream)
     )
     metadata = row.get("metadata") or {}
@@ -126,6 +128,7 @@ def build_watch_payload(
         "copy_sha": (copy or {}).get("sha"),
         "copy": (
             {
+                "partial_update": partial_update,
                 "size_bytes": copy.get("size_bytes"),
                 "location": copy.get("location"),
                 "storage_backend": copy.get("storage_backend"),
@@ -198,7 +201,7 @@ class WatchPoller:
         self,
         settings: Any,
         database: Any,
-        fetch_upstream_sha: Callable[[str], str | None],
+        fetch_upstream_sha: Callable[[str, str], str | None],
     ):
         import threading
 
@@ -225,8 +228,6 @@ class WatchPoller:
             self._thread = None
 
     def _run(self) -> None:
-        import time as time_module
-
         while not self._stop.is_set():
             try:
                 self.work_pass()
@@ -260,13 +261,7 @@ class WatchPoller:
         from .sources import SourceConfigError
 
         try:
-            try:
-                sha = self._fetch_upstream_sha(
-                    row["repo_id"], row.get("source") or "huggingface"
-                )
-            except TypeError:
-                # Fetchers that predate per-source watches take only the repo id.
-                sha = self._fetch_upstream_sha(row["repo_id"])
+            sha = self._fetch_upstream_sha(row["repo_id"], row.get("source") or "huggingface")
         except SourceConfigError:
             # The deployment no longer has this source enabled: leave the
             # watch alone rather than score it as an unreachable upstream.

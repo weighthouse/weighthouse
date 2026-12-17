@@ -8,14 +8,12 @@ import {
   LogOut,
   Menu,
   Search,
-  Server,
   Settings,
   UploadCloud,
   UserCircle,
   X,
 } from 'lucide-react'
 import { NavLink, useLocation, useNavigate } from 'react-router-dom'
-import { api } from '../api'
 import { BRAND } from '../brand.ts'
 import { BrandMark } from './BrandMarks'
 import type { User } from '../types'
@@ -35,7 +33,6 @@ const links = [
   { to: '/watched', label: 'Watched', icon: Eye },
   { to: '/uploads', label: 'Uploads', icon: UploadCloud },
   { to: '/downloads', label: 'Downloads', icon: Download },
-  { to: '/runtimes', label: 'Runtimes', icon: Server, adminOnly: true },
 ]
 
 export default function Shell({ children, activeDownloads, staleWatches, user, onLogout }: ShellProps) {
@@ -43,24 +40,7 @@ export default function Shell({ children, activeDownloads, staleWatches, user, o
   const location = useLocation()
   const searchInput = useRef<HTMLInputElement>(null)
   const [query, setQuery] = useState('')
-  const [runtimeTargetCount, setRuntimeTargetCount] = useState<number | null>(null)
   const [mobileOpen, setMobileOpen] = useState(false)
-
-  useEffect(() => {
-    // Runtime dispatch stays hidden until at least one target is
-    // configured server-side; an unknown count (health request failed)
-    // degrades to the admin entry, same as before.
-    let ignore = false
-    api
-      .health()
-      .then((payload) => {
-        if (!ignore) setRuntimeTargetCount(payload.runtime_target_count ?? 0)
-      })
-      .catch(() => undefined)
-    return () => {
-      ignore = true
-    }
-  }, [])
 
   // The Explore page owns the query in the URL; the top bar box mirrors
   // it so the field and the results never disagree.
@@ -111,10 +91,7 @@ export default function Shell({ children, activeDownloads, staleWatches, user, o
           </form>
 
           <nav className="primary-nav" aria-label="Primary navigation">
-            {links
-              .filter((link) => !link.adminOnly || user.role === 'admin')
-              .filter((link) => link.to !== '/runtimes' || (runtimeTargetCount ?? 1) > 0)
-              .map(({ to, label, icon: Icon }) => (
+            {links.map(({ to, label, icon: Icon }) => (
               <NavLink key={to} to={to} className={({ isActive }) => (isActive ? 'active' : '')}>
                 <Icon size={16} aria-hidden="true" />
                 <span>{label}</span>
@@ -161,10 +138,7 @@ export default function Shell({ children, activeDownloads, staleWatches, user, o
                 placeholder="Search the Hub"
               />
             </form>
-            {links
-              .filter((link) => !link.adminOnly || user.role === 'admin')
-              .filter((link) => link.to !== '/runtimes' || (runtimeTargetCount ?? 1) > 0)
-              .map(({ to, label, icon: Icon }) => (
+            {links.map(({ to, label, icon: Icon }) => (
               <NavLink key={to} to={to} onClick={() => setMobileOpen(false)}>
                 <Icon size={18} />
                 {label}

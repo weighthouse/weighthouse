@@ -1,15 +1,6 @@
-"""Route-wall coverage for the endpoints no test had ever touched.
-
-A first pass over the attested route table (test_routes.py) and the rest of
-the suite showed fifteen endpoints with zero route-level tests: the saved
-model and collection surface (views and groups), the hub detail and GGUF
-range proxy, the single-copy fetch plus its S3-only lifecycle actions
-(restore, cache eviction, moves), the manifest verify and sha-pinned card
-reads, the watch acknowledge, and the runtime job fetch. The logic behind
-most of these was tested at its module, but the branch that turns a module
-error into the right status and detail — and the visibility and ownership
-rules around it — was never exercised through the app. That wall is what
-this file pins.
+"""Route-level coverage for saved models, collections, Hub reads, local
+copy operations, pinned cards and watch acknowledgements. Exercise the
+HTTP status, visibility and ownership checks around each operation.
 """
 
 from __future__ import annotations
@@ -126,16 +117,17 @@ def test_saved_model_metadata_over_the_cap_is_rejected(client, sign_in):
 
 
 def test_saved_models_are_per_user(client, sign_in):
-    created = client.post(
+    client.post(
         "/api/users",
         json={"username": "member", "display_name": "Member", "password": "longenough1"},
         headers={"X-CSRF-Token": sign_in},
     )
     member = client.__class__(main_module.app)
-    member_csrf = member.post(
+    login = member.post(
         "/api/auth/login",
         json={"username": "member", "password": "longenough1"},
-    ).json()["csrf_token"]
+    )
+    assert login.status_code == 200
 
     client.post(
         "/api/saved-models",
@@ -197,10 +189,11 @@ def test_collections_are_per_user(client, sign_in):
         headers={"X-CSRF-Token": sign_in},
     )
     member = client.__class__(main_module.app)
-    member_csrf = member.post(
+    login = member.post(
         "/api/auth/login",
         json={"username": "member", "password": "longenough1"},
-    ).json()["csrf_token"]
+    )
+    assert login.status_code == 200
 
     client.post(
         "/api/collections", json={"name": "keeper view"}, headers={"X-CSRF-Token": sign_in}
@@ -341,7 +334,7 @@ def _s3_app(client, monkeypatch):
     monkeypatch.setattr(
         main_module.model_storage, "evict_repository_cache", lambda repo_id, **kwargs: None
     )
-    monkeypatch.setattr(main_module.model_storage, "list_repository_files", lambda repo_id: {"files": [], "total_bytes": 0})
+    monkeypatch.setattr(main_module.model_storage, "list_repository_files", lambda repo_id, *, source: {"files": [], "total_bytes": 0})
     monkeypatch.setattr(main_module.indexer, "index_path", lambda root: None)
     monkeypatch.setattr(
         main_module.indexer,
@@ -497,7 +490,8 @@ def test_card_route_pins_to_the_copy_sha_and_reuses_the_snapshot(
     _seed(client, "acme/carded", sha="sha-pinned")
     calls: list[str] = []
 
-    def fake_card(repo_id, revision="main"):
+    def fake_card(repo_id, revision="main", *, source):
+        assert source == "huggingface"
         calls.append(revision)
         return "# card text"
 
@@ -571,43 +565,17 @@ def test_watch_seen_refuses_unknown_and_clean_watches(client, sign_in):
     assert absent.status_code == 404
 
 
-# ---------------------------------------------------------------------------
-# Runtime job fetch: the read side of the token ladder for one job.
-
-def test_runtime_job_fetch_returns_the_row_and_404s_when_absent(client, monkeypatch):
-    import uuid
-
-    main_module.database.create_runtime_job(
-        {
-            "id": uuid.uuid4().hex,
-            "target_id": "box",
-            "target_name": "box",
-            "target_kind": "ollama",
-            "repo_id": "acme/stored",
-            "runtime_model_name": "stored",
-            "source_file": None,
-            "status": "complete",
-            "total_bytes": 100,
-            "processed_bytes": 100,
-            "progress": 100,
-            "message": "Loaded",
-            "error": None,
-            "created_at": MOMENT,
-            "updated_at": MOMENT,
-            "completed_at": MOMENT,
-            "user_id": None,
-        }
-    )
-    job_id = main_module.database.list_runtime_jobs(limit=1)[0]["id"]
-
-    tokenized = dataclasses.replace(main_module.settings, runtime_api_token="test-token")
-    monkeypatch.setattr(main_module, "settings", tokenized)
-    headers = {"Authorization": "Bearer test-token"}
-
-    job = client.get(f"/api/runtime-jobs/{job_id}", headers=headers)
-    assert job.status_code == 200, job.text
-    assert job.json()["status"] == "complete"
-
-    missing = client.get("/api/runtime-jobs/ghost", headers=headers)
-    assert missing.status_code == 404
-    assert missing.json()["detail"] == "Runtime job not found."
+def test_s3_evict_and_delete_preserve_same_id_sibling(client, sign_in, monkeypatch):
+    _s3_app(client, monkeypatch)
+    for source in ("huggingface", "modelscope"):
+        _seed(client, "acme/same", source=source, relative_path=f"{source}/acme/same", storage_backend="s3")
+    headers = {"X-CSRF-Token": sign_in}
+    url = "/api/local-models/acme/same"
+    evicted = client.delete(url + "/cache?source=modelscope", headers=headers)
+    assert evicted.json()["model"]["source"] == "modelscope"
+    assert main_module.database.get_local_model("acme/same", source="huggingface")["cached"]
+    deleted = client.request("DELETE", url + "?source=modelscope", headers=headers,
+                             json={"confirmation": "acme/same"})
+    assert deleted.status_code == 200, deleted.text
+    assert main_module.database.get_local_model("acme/same", source="modelscope") is None
+    assert main_module.database.get_local_model("acme/same", source="huggingface")["cached"]

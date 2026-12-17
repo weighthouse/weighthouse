@@ -10,7 +10,7 @@ from huggingface_hub import snapshot_download as hf_snapshot_download
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Download one repository snapshot.")
-    parser.add_argument("--source", default="huggingface")
+    parser.add_argument("--source", choices=("huggingface", "modelscope"), default="huggingface")
     parser.add_argument("--repo-id", required=True)
     parser.add_argument("--revision", default=None)
     parser.add_argument("--target", required=True)

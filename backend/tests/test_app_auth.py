@@ -8,7 +8,6 @@ the session lifecycle, and the agent-key scope ladder at real routes.
 
 from __future__ import annotations
 
-from pathlib import Path
 
 import pytest
 
@@ -138,11 +137,9 @@ def test_agent_key_scope_ladder_per_route_family(client, sign_in):
     def bearer(key: dict) -> dict:
         return {"Authorization": f"Bearer {key['key']}"}
 
-    # read gates location facts; a search-only key has no business there.
+    # A search-scoped key reads the same facts as a read-scoped key.
     assert client.get("/api/locations", headers=bearer(read_key)).status_code == 200
-    denied = client.get("/api/locations", headers=bearer(search_key))
-    assert denied.status_code == 403
-    assert "lacks the 'read' scope" in denied.json()["detail"]
+    assert client.get("/api/locations", headers=bearer(search_key)).status_code == 200
 
     # queue opens the update-apply door, which answers 404 for a ghost
     # copy once the gate is passed; a read key never reaches it.
@@ -176,9 +173,7 @@ def test_agent_key_scope_ladder_per_route_family(client, sign_in):
         monkeypatch.undo()
 
     # Every bearer request left one audit row, method, path, status.
-    events = client.get(
-        f"/api/agent-keys/{queue_key['id']}/events", headers=bearer(read_key)
-    )
+    events = client.get(f"/api/agent-keys/{queue_key['id']}/events")
     assert events.status_code == 200
     rows = events.json()["items"]
     assert any(
@@ -230,3 +225,140 @@ def test_mcp_route_framing_and_auth(client, sign_in):
         headers={"Authorization": "Bearer ak-not-a-key"},
     )
     assert forged.status_code == 401
+
+
+def test_admin_creates_a_viewer_account_and_viewers_cannot_write(client, sign_in):
+    import app.main as main_module
+    from fastapi.testclient import TestClient
+
+    created = client.post(
+        "/api/users",
+        json={
+            "username": "reader",
+            "display_name": "Reader",
+            "password": "longenough1",
+            "role": "viewer",
+        },
+        headers={"X-CSRF-Token": sign_in},
+    )
+    assert created.status_code == 201
+    assert created.json()["role"] == "viewer"
+
+    reader = TestClient(main_module.app)
+    signed = reader.post(
+        "/api/auth/login",
+        json={"username": "reader", "password": "longenough1"},
+    )
+    assert signed.status_code == 200
+
+    browse = reader.get("/api/local-models")
+    assert browse.status_code == 200
+
+    csrf = signed.json()["csrf_token"]
+    queued = reader.post(
+        "/api/downloads",
+        json={"repo_id": "acme/tiny"},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert queued.status_code == 403
+    created_again = reader.post(
+        "/api/users",
+        json={"username": "sneaky", "display_name": "Sneaky", "password": "longenough1"},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert created_again.status_code == 403
+
+
+def test_create_user_rejects_an_admin_role(client, sign_in):
+    import app.main as main_module  # noqa: F401 - documents the route module
+
+    refused = client.post(
+        "/api/users",
+        json={
+            "username": "sneaky",
+            "display_name": "Sneaky",
+            "password": "longenough1",
+            "role": "admin",
+        },
+        headers={"X-CSRF-Token": sign_in},
+    )
+    assert refused.status_code == 422
+
+
+@pytest.mark.parametrize("client", ["sqlite", "postgresql"], indirect=True)
+def test_mcp_decisions_distinguish_scope_denials_from_tool_failures(client, sign_in, monkeypatch):
+    import app.main as main
+    from dataclasses import replace
+
+    monkeypatch.setattr(main, "settings", replace(main.settings, audit_log_enabled=True))
+    session = {"X-CSRF-Token": sign_in}
+    key = client.post("/api/agent-keys", headers=session,
+                      json={"name": "inventory", "scopes": ["read"]}).json()
+    bearer = {"Authorization": f"Bearer {key['key']}"}
+    key_id = key["record"]["id"]
+
+    def call(name, headers=bearer):
+        return client.post("/api/mcp", headers=headers, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": {
+                "repo_id": "acme/missing", "source": "modelscope", "token": "never-log-this",
+            }},
+        })
+
+    denied = call("delete_copy")
+    assert denied.status_code == 200 and denied.json()["result"]["isError"]
+    assert call("model_files").json()["result"]["isError"]
+    assert "structuredContent" in call("library_list").json()["result"]
+    assert call("never-log-this").status_code == 400
+    assert call("library_list", session).status_code == 200
+    with main.database.connect() as connection:
+        events = [dict(r) for r in connection.execute(
+            "SELECT * FROM audit_events WHERE action LIKE ? ORDER BY seq", ("mcp:%",)
+        ).fetchall()]
+    assert [(r["action"], r["outcome"]) for r in events] == [
+        ("mcp:delete_copy", "deny"), ("mcp:model_files", "allow"),
+        ("mcp:library_list", "allow"), ("mcp:unknown", "deny"), ("mcp:library_list", "allow"),
+    ]
+    assert events[0]["resource"] == "modelscope/acme/missing"
+    assert "mutate" in events[0]["reason"]
+    assert events[1]["reason"] == "Tool execution failed"
+    assert events[2]["reason"] is None
+    assert all(r["principal_kind"] == "agent" and r["principal_id"] == key_id for r in events[:4])
+    assert events[4]["principal_kind"] == "user"
+    assert len({r["request_id"] for r in events}) == 5
+    history = main.database.list_agent_key_events(key_id)
+    assert {(r["tool"], r["tool_outcome"], r["status"]) for r in history} == {
+        ("delete_copy", "denied", 200), ("model_files", "error", 200),
+        ("library_list", "success", 200), ("unknown", "denied", 400),
+    }
+    assert "never-log-this" not in str(events + history)
+    assert key["key"] not in str(events + history)
+
+
+def test_mcp_search_leaves_event_loop_free(client, sign_in, monkeypatch):
+    import asyncio
+    import threading
+
+    from app import main
+
+    # The event loop must be able to run a callback while the provider is
+    # waiting. No sleeps or assumptions about how fast the machine is.
+    released = threading.Event()
+
+    def search(*args, **kwargs):
+        client.portal.start_task_soon(release_search)
+        if not released.wait(timeout=5):
+            raise AssertionError("MCP blocked the event loop")
+        return []
+
+    async def release_search():
+        asyncio.get_running_loop().call_soon(released.set)
+
+    monkeypatch.setattr(main.hub, "search_models", search)
+    response = client.post("/api/mcp", headers={"X-CSRF-Token": sign_in}, json={
+        "jsonrpc": "2.0", "method": "tools/call", "id": 1,
+        "params": {"name": "search_models", "arguments": {"query": "tiny"}},
+    })
+    assert response.status_code == 200
+    assert released.is_set()
+    assert response.json()["result"]["structuredContent"]["items"] == []

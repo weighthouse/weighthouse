@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from .indexer import directory_stats
+from .sources import SOURCE_HUGGINGFACE
 from .manifests import (
     LEGACY_MANIFEST_FILENAME,
     MANIFEST_FILENAME,
@@ -223,6 +224,7 @@ def delete_whole_copy(
     *,
     model_storage: Any,
     storage_root: Path,
+    source: str = SOURCE_HUGGINGFACE,
 ) -> None:
     """Remove the entire copy, its durable S3 objects if any, and the record.
 
@@ -235,6 +237,6 @@ def delete_whole_copy(
         raise DeletionError("Repository name confirmation does not match.")
     if root.resolve() == storage_root.resolve():
         raise DeletionError("Refusing to delete the storage root itself.")
-    model_storage.delete_repository(repo_id)
+    model_storage.delete_repository(repo_id, source=source)
     if root.exists():
         shutil.rmtree(root)

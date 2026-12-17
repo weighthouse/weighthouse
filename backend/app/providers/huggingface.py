@@ -10,6 +10,7 @@ import httpx
 from huggingface_hub import HfApi, hf_hub_download, hf_hub_url
 
 from ..brand import BRAND
+from ..sources import huggingface_connection
 from ..cardsanitize import clean_model_card
 from ..config import Settings, validate_repo_id
 
@@ -97,15 +98,10 @@ def parse_gguf_range(value: str | None) -> tuple[int, int]:
 class HuggingFaceSource:
     def __init__(self, settings: Settings, profile: Any = None):
         self.settings = settings
-        endpoint = None
-        token = settings.hf_token
-        if profile is not None:
-            if profile.endpoint:
-                endpoint = profile.endpoint
-            token = profile.token if profile.token is not None else token
+        self.endpoint, self._token = huggingface_connection(settings, profile)
         self.api = HfApi(
-            endpoint=endpoint or settings.hf_endpoint,
-            token=token or False,
+            endpoint=self.endpoint,
+            token=self._token or False,
             library_name=BRAND.hf_library_name,
             library_version=settings.app_version,
         )
@@ -255,7 +251,7 @@ class HuggingFaceSource:
                 "files": files,
                 "total_bytes": sum(item["size"] for item in files),
                 "security_status": self._security_status(info),
-                "source_url": f"{self.settings.hf_endpoint}/{validated}",
+                "source_url": f"{self.endpoint}/{validated}",
             }
         )
         return result
@@ -279,8 +275,8 @@ class HuggingFaceSource:
                 filename="README.md",
                 revision=revision,
                 cache_dir=self.settings.hub_cache_path,
-                token=self.settings.hf_token or False,
-                endpoint=self.settings.hf_endpoint,
+                token=self._token or False,
+                endpoint=self.endpoint,
             )
         except Exception:
             return None
@@ -304,7 +300,7 @@ class HuggingFaceSource:
             repo_id=validated_repo,
             filename=validated_filename,
             revision=revision,
-            endpoint=self.settings.hf_endpoint,
+            endpoint=self.endpoint,
         )
         headers = {
             "Accept": "application/octet-stream",
@@ -312,8 +308,8 @@ class HuggingFaceSource:
             "Range": f"bytes={start}-{end}",
             "User-Agent": f"{BRAND.slug}/{self.settings.app_version}",
         }
-        if self.settings.hf_token:
-            headers["Authorization"] = f"Bearer {self.settings.hf_token}"
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
 
         with self.range_client.stream("GET", url, headers=headers) as response:
             if response.status_code in {401, 403}:

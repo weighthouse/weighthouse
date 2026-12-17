@@ -57,19 +57,51 @@ export interface Health {
   accounts_enabled: boolean
   upload_chunk_bytes: number
   max_upload_size_bytes: number
-  runtime_target_count: number
-  runtime_api_token_configured: boolean
   sources?: SourceProfile[]
   primary_source?: string
   layout_migration_pending?: boolean
+}
+
+export interface ServerStatus {
+  database_connected: boolean
+  hub: { enabled: boolean; providers: string[] }
+  audit: { enabled: boolean; retention_days: number; stdout: boolean }
+  downloads: { concurrent: number; workers: number; attempts: number; retry_seconds: number; xet: boolean }
+  auth: { secure_cookies: boolean; session_hours: number; origin_check: boolean }
+}
+
+export interface AuditEvent {
+  seq: number
+  occurred_at: string
+  principal_kind: string
+  principal_id: string | null
+  action: string
+  resource: string | null
+  outcome: string
+  reason: string | null
+  client_ip: string | null
+  request_id: string | null
 }
 
 export interface User {
   id: string
   username: string
   display_name: string
-  role: 'admin' | 'member'
+  role: 'admin' | 'member' | 'viewer'
   created_at: string
+}
+
+export interface GroupRecord {
+  id: string
+  name: string
+  description: string
+  origin: 'local' | 'idp'
+  external_key: string | null
+  atoms: string[]
+  member_ids: string[]
+  members: { id: string; username: string }[]
+  created_at: string
+  updated_at: string
 }
 
 export interface AgentKeyRecord {
@@ -104,6 +136,8 @@ export interface AgentKeyEvent {
   method: string
   path: string
   status: number
+  tool?: string | null
+  tool_outcome?: 'success' | 'denied' | 'error' | null
   created_at: string
 }
 
@@ -118,6 +152,7 @@ export interface WatchRecord {
   state: 'copy' | 'no-copy'
   copy_sha: string | null
   copy: {
+    partial_update?: boolean
     size_bytes: number | null
     location: string | null
     storage_backend: string
@@ -219,6 +254,7 @@ export interface DownloadJob {
 }
 
 export interface LocalModel {
+  partial_update?: boolean
   repo_id: string
   source?: string
   relative_path: string
@@ -341,36 +377,6 @@ export interface VerifyReport {
     blob: string | null
   }>
   repair: string | null
-}
-
-export interface RuntimeTarget {
-  id: string
-  name: string
-  kind: 'ollama' | 'vllm'
-  base_url: string
-  remote_model_root?: string | null
-  authenticated: boolean
-  transfer_mode: 'blob-upload' | 'shared-path'
-  keep_alive?: string | number | null
-}
-
-export interface RuntimeJob {
-  id: string
-  target_id: string
-  target_name: string
-  target_kind: 'ollama' | 'vllm'
-  repo_id: string
-  runtime_model_name: string
-  source_file?: string | null
-  status: 'queued' | 'preparing' | 'transferring' | 'loading' | 'ready' | 'failed'
-  total_bytes: number
-  processed_bytes: number
-  progress: number
-  message: string
-  error?: string | null
-  created_at: string
-  updated_at: string
-  completed_at?: string | null
 }
 
 export interface Collection {

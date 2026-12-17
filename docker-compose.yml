@@ -2,7 +2,7 @@ name: weighthouse
 
 services:
   weighthouse:
-    image: ghcr.io/weighthouse/weighthouse:v2.1.0
+    image: ghcr.io/weighthouse/weighthouse:v2.2.0
     build:
       context: .
       dockerfile: Dockerfile
@@ -25,10 +25,16 @@ services:
       MODELSCOPE_ENDPOINT: "${MODELSCOPE_ENDPOINT:-}"
       DISABLE_HUGGINGFACE: "${DISABLE_HUGGINGFACE:-false}"
       SOURCES_JSON: "${SOURCES_JSON:-}"
+      ENABLE_XET: "${ENABLE_XET:-0}"
       MAX_CONCURRENT_DOWNLOADS: "${MAX_CONCURRENT_DOWNLOADS:-2}"
       DOWNLOAD_WORKERS_PER_JOB: "${DOWNLOAD_WORKERS_PER_JOB:-4}"
       DOWNLOAD_MAX_ATTEMPTS: "${DOWNLOAD_MAX_ATTEMPTS:-3}"
       DOWNLOAD_RETRY_SECONDS: "${DOWNLOAD_RETRY_SECONDS:-2}"
+      HUB_ENABLED: "${HUB_ENABLED:-false}"
+      HUB_PROVIDERS: "${HUB_PROVIDERS:-hf,modelscope}"
+      AUDIT_LOG_ENABLED: "${AUDIT_LOG_ENABLED:-false}"
+      AUDIT_LOG_STDOUT: "${AUDIT_LOG_STDOUT:-false}"
+      AUDIT_RETENTION_DAYS: "${AUDIT_RETENTION_DAYS:-90}"
       ACCOUNTS_ENABLED: "${ACCOUNTS_ENABLED:-true}"
       ALLOW_INSECURE_COOKIES: "${ALLOW_INSECURE_COOKIES:-}"
       ALLOW_ACCOUNTLESS: "${ALLOW_ACCOUNTLESS:-}"

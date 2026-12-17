@@ -1,17 +1,13 @@
 """Model Context Protocol server over the agent-key API.
 
 Agents that speak MCP connect here the way a browser connects to the
-web app: the same library, the same visibility rules, the same scope
-ladder. The transport is the streamable-HTTP shape of the protocol in
+web app: the same library and the same visibility rules. The transport is the streamable-HTTP shape of the protocol in
 its ``2025-06-18`` form — one JSON-RPC message per POST, answered with
 a single JSON response — stateless: no sessions, no SSE streams, no
 server-to-client requests for a library that acts only when asked.
 
-Every tool call is the owner acting through a key: tools resolve
-against the acting user's visible models exactly like the HTTP
-endpoints they reuse, so an agent cannot see past what its owner can.
-Authorization, once more, is the scope ladder — a key without the
-matching scope gets an honest, per-tool denial it can report.
+A session uses its role plus group permissions. A key uses its own
+scopes. Both resolve models against the acting account's visibility.
 
 Tool failures are reported inside ``tools/call`` results (``isError``)
 per the protocol, so an LLM sees the reason and can self-correct;
@@ -31,6 +27,7 @@ from .brand import BRAND
 from .config import repository_path, settings as app_settings
 from .deletion import DeletionError, delete_selected_files, delete_whole_copy
 from .planning import SelectionError, resolve_selection
+from .sources import SourceRegistry, validate_source_id
 from .updates import UpdateApplyError, apply_paths, exact_patterns
 from .verify import VerifyError, verify_copy
 from .watch import WatchError
@@ -42,7 +39,6 @@ PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
-INTERNAL_ERROR = -32603
 
 MAX_TEXT_CONTENT = 240_000
 
@@ -65,6 +61,15 @@ class McpServices:
     tracked_update_diff: Callable[..., dict[str, Any]] | None = None
     watch_ensure: Callable[..., Any] | None = None
     locations: list = field(default_factory=list)
+    # Request-local metadata. Never copy arbitrary tool arguments or
+    # exception text to the audit log or the key's request history.
+    # None identifies key-based dispatch. An empty session has no permissions.
+    session_permissions: frozenset[str] | None = None
+    tool: str | None = None
+    tool_outcome: str | None = None
+    tool_reason: str | None = None
+    tool_resource: str | None = None
+    upload_allowed: Callable[[dict, dict, str], bool] | None = None
 
 
 def _rpc_result(request_id: Any, result: dict[str, Any]) -> dict[str, Any]:
@@ -97,8 +102,22 @@ def _text_call_result(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def tool_definitions() -> list[dict[str, Any]]:
+def tool_definitions(registry: SourceRegistry | None = None) -> list[dict[str, Any]]:
     """The tools an MCP client sees from ``tools/list``."""
+    upstream: dict[str, Any] = {
+        "type": "string",
+        "description": "Upstream source id. Defaults to the deployment's primary source.",
+    }
+    if registry is not None:
+        if registry.primary_id is not None:
+            upstream["enum"] = [profile.id for profile in registry.enabled_sources()]
+            upstream["default"] = registry.primary_id
+        else:
+            upstream["description"] = "No upstream sources are enabled."
+    stored = {
+        "type": "string",
+        "description": "Stored source id from library_list. Required when several visible copies share this repo_id.",
+    }
     return [
         {
             "name": "search_models",
@@ -116,14 +135,12 @@ def tool_definitions() -> list[dict[str, Any]]:
                     },
                     "task": {"type": "string", "description": "Pipeline tag filter."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50},
-                    "source": {
-                        "type": "string",
-                        "description": "Source id; defaults to the deployment's primary source.",
-                    },
+                    "source": upstream,
                 },
             },
             "annotations": {"readOnlyHint": True, "openWorldHint": True},
             "requiredScope": "search",
+            "requiredPermission": "models:read",
         },
         {
             "name": "model_details",
@@ -135,16 +152,14 @@ def tool_definitions() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "repo_id": {"type": "string", "description": "org/name on the Hub."},
-                    "revision": {"type": "string", "description": "Branch or tag, default main."},
-                    "source": {
-                        "type": "string",
-                        "description": "Source id; defaults to the deployment's primary source.",
-                    },
+                    "revision": {"type": "string", "description": "Revision or commit. Defaults to the selected source’s default revision."},
+                    "source": upstream,
                 },
                 "required": ["repo_id"],
             },
             "annotations": {"readOnlyHint": True, "openWorldHint": True},
             "requiredScope": "search",
+            "requiredPermission": "models:read",
         },
         {
             "name": "library_list",
@@ -154,10 +169,14 @@ def tool_definitions() -> list[dict[str, Any]]:
             ),
             "inputSchema": {
                 "type": "object",
-                "properties": {"query": {"type": "string", "description": "Substring filter."}},
+                "properties": {
+                    "query": {"type": "string", "description": "Substring filter."},
+                    "source": {"type": "string", "description": "Filter visible copies by stored source id."},
+                },
             },
             "annotations": {"readOnlyHint": True, "openWorldHint": False},
             "requiredScope": "read",
+            "requiredPermission": "models:read",
         },
         {
             "name": "model_files",
@@ -167,11 +186,12 @@ def tool_definitions() -> list[dict[str, Any]]:
             ),
             "inputSchema": {
                 "type": "object",
-                "properties": {"repo_id": {"type": "string"}},
+                "properties": {"repo_id": {"type": "string"}, "source": stored},
                 "required": ["repo_id"],
             },
             "annotations": {"readOnlyHint": True, "openWorldHint": False},
             "requiredScope": "read",
+            "requiredPermission": "models:read",
         },
         {
             "name": "check_updates",
@@ -181,11 +201,12 @@ def tool_definitions() -> list[dict[str, Any]]:
             ),
             "inputSchema": {
                 "type": "object",
-                "properties": {"repo_id": {"type": "string"}},
+                "properties": {"repo_id": {"type": "string"}, "source": stored},
                 "required": ["repo_id"],
             },
             "annotations": {"readOnlyHint": True, "openWorldHint": True},
             "requiredScope": "read",
+            "requiredPermission": "models:read",
         },
         {
             "name": "verify_copy",
@@ -195,11 +216,12 @@ def tool_definitions() -> list[dict[str, Any]]:
             ),
             "inputSchema": {
                 "type": "object",
-                "properties": {"repo_id": {"type": "string"}},
+                "properties": {"repo_id": {"type": "string"}, "source": stored},
                 "required": ["repo_id"],
             },
             "annotations": {"readOnlyHint": True, "openWorldHint": False},
             "requiredScope": "read",
+            "requiredPermission": "models:read",
         },
         {
             "name": "storage_locations",
@@ -207,6 +229,7 @@ def tool_definitions() -> list[dict[str, Any]]:
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": True, "openWorldHint": False},
             "requiredScope": "read",
+            "requiredPermission": "models:read",
         },
         {
             "name": "plan_download",
@@ -227,15 +250,13 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "include_patterns": {"type": "array", "items": {"type": "string"}},
                     "exclude_patterns": {"type": "array", "items": {"type": "string"}},
                     "exclude_unsafe": {"type": "boolean"},
-                    "source": {
-                        "type": "string",
-                        "description": "Source id; defaults to the deployment's primary source.",
-                    },
+                    "source": upstream,
                 },
                 "required": ["repo_id"],
             },
             "annotations": {"readOnlyHint": True, "openWorldHint": True},
             "requiredScope": "read",
+            "requiredPermission": "models:read",
         },
         {
             "name": "queue_download",
@@ -261,10 +282,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                         "type": "boolean",
                         "description": "Also watch the repository for updates (default true).",
                     },
-                    "source": {
-                        "type": "string",
-                        "description": "Source id; defaults to the deployment's primary source.",
-                    },
+                    "source": upstream,
                 },
                 "required": ["repo_id"],
             },
@@ -275,6 +293,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                 "openWorldHint": True,
             },
             "requiredScope": "queue",
+            "requiredPermission": "models:download",
         },
         {
             "name": "download_status",
@@ -288,6 +307,7 @@ def tool_definitions() -> list[dict[str, Any]]:
             },
             "annotations": {"readOnlyHint": True, "openWorldHint": False},
             "requiredScope": "read",
+            "requiredPermission": "models:read",
         },
         {
             "name": "queue_update",
@@ -299,6 +319,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "repo_id": {"type": "string"},
+                    "source": stored,
                     "paths": {"type": "array", "items": {"type": "string"}},
                 },
                 "required": ["repo_id"],
@@ -310,6 +331,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                 "openWorldHint": True,
             },
             "requiredScope": "queue",
+            "requiredPermission": "models:download",
         },
         {
             "name": "move_copy",
@@ -321,6 +343,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "repo_id": {"type": "string"},
+                    "source": stored,
                     "destination": {"type": "string", "description": "Declared location name."},
                 },
                 "required": ["repo_id", "destination"],
@@ -332,6 +355,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                 "openWorldHint": False,
             },
             "requiredScope": "mutate",
+            "requiredPermission": "library:move",
         },
         {
             "name": "delete_files",
@@ -343,6 +367,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "repo_id": {"type": "string"},
+                    "source": stored,
                     "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                 },
                 "required": ["repo_id", "paths"],
@@ -354,6 +379,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                 "openWorldHint": False,
             },
             "requiredScope": "mutate",
+            "requiredPermission": "library:delete",
         },
         {
             "name": "delete_copy",
@@ -366,6 +392,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "repo_id": {"type": "string"},
+                    "source": stored,
                     "confirmation": {
                         "type": "string",
                         "description": "Repeat repo_id exactly to confirm.",
@@ -380,6 +407,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                 "openWorldHint": False,
             },
             "requiredScope": "mutate",
+            "requiredPermission": "library:delete",
         },
         {
             "name": "rescan_storage",
@@ -395,6 +423,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                 "openWorldHint": False,
             },
             "requiredScope": "mutate",
+            "requiredPermission": "library:scan",
         },
     ]
 
@@ -406,17 +435,37 @@ def _require_scope(scopes: set[str], required: str) -> None:
         )
 
 
-def _resolve_source(services: McpServices, args: dict[str, Any]) -> str | None:
-    requested = str(args.get("source") or "").strip() or None
+def _requested_source(args: dict[str, Any]) -> str | None:
+    if "source" not in args:
+        return None
+    value = args["source"]
+    if not isinstance(value, str):
+        raise McpToolError("source must be a source id.")
+    try:
+        return validate_source_id(value)
+    except ValueError as error:
+        raise McpToolError(str(error)) from error
+
+
+def _resolve_source(services: McpServices, args: dict[str, Any]) -> str:
+    requested = _requested_source(args)
     hub = services.hub
     registry = getattr(hub, "sources", None)
     if registry is None:
-        return requested
+        return requested or getattr(hub, "primary_id", None) or "huggingface"
     try:
         profile = registry.resolve(requested)
     except Exception as error:
         raise McpToolError(str(error)) from error
     return profile.id
+
+
+def _revision(services: McpServices, args: dict[str, Any], source: str) -> str:
+    revision = str(args.get("revision") or "").strip()
+    registry = getattr(services.hub, "sources", None)
+    if registry is not None and revision in ("", "main"):
+        return registry.resolve(source).capabilities.default_revision
+    return revision or "main"
 
 
 def _visible_model(services: McpServices, user: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
@@ -427,7 +476,11 @@ def _visible_model(services: McpServices, user: dict[str, Any], args: dict[str, 
         validated = validate_repo_id(repo_id)
     except ValueError as error:
         raise McpToolError(str(error)) from error
+    # A stored copy remains available even when its upstream has been disabled.
+    source = _requested_source(args)
     rows = services.database.find_visible_local_models(user["id"], validated)
+    if source is not None:
+        rows = [row for row in rows if row["source"] == source]
     if not rows:
         raise McpToolError(f"Local model not found: {repo_id}")
     if len(rows) > 1:
@@ -436,7 +489,19 @@ def _visible_model(services: McpServices, user: dict[str, Any], args: dict[str, 
             f"This repository is stored from more than one source ({names}); "
             "specify which copy you mean with a source."
         )
-    return rows[0]
+    model = rows[0]
+    services.tool_resource = f"{model['source']}/{model['repo_id']}"
+    if model["source"] == "user-upload":
+        required = {
+            "delete_files": "repo:delete",
+            "delete_copy": "repo:delete",
+            "move_copy": "repo:admin",
+        }.get(services.tool)
+        if required and (not services.upload_allowed or not services.upload_allowed(user, model, required)):
+            services.tool_outcome = "denied"
+            services.tool_reason = f"Missing permission: {required}"
+            raise McpToolError(f"Local model not found: {repo_id}")
+    return model
 
 
 def _model_root(services: McpServices, model: dict[str, Any]) -> Path:
@@ -480,14 +545,13 @@ def _tool_search_models(services: McpServices, user: dict[str, Any], args: dict[
         raise McpToolError(f"Hub search failed: {error}") from error
     local_ids = {
         model["repo_id"]
-        for model in services.database.list_local_models()
-        if source is None or model.get("source") == source
+        for model in services.database.list_visible_local_models(user["id"])
+        if model["source"] == source
     }
-    resolved = source or getattr(services.hub, "primary_id", None) or "huggingface"
     for item in items:
         item["local"] = item["id"] in local_ids
-        item["source"] = resolved
-    return {"items": items, "count": len(items), "source": resolved}
+        item["source"] = source
+    return {"items": items, "count": len(items), "source": source}
 
 
 def _tool_model_details(services: McpServices, user: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
@@ -501,20 +565,22 @@ def _tool_model_details(services: McpServices, user: dict[str, Any], args: dict[
     source = _resolve_source(services, args)
     try:
         details = services.hub.model_details(
-            validated, str(args.get("revision") or "main"), source=source
+            validated, _revision(services, args, source), source=source
         )
     except Exception as error:
         raise McpToolError(f"Hub details failed: {error}") from error
-    resolved = source or getattr(services.hub, "primary_id", None) or "huggingface"
     details["local"] = bool(
-        services.database.find_local_models(validated, source=resolved)
+        services.database.get_visible_local_model(user["id"], validated, source=source)
     )
-    details["source"] = resolved
+    details["source"] = source
     return details
 
 
 def _tool_library_list(services: McpServices, user: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    source = _requested_source(args)
     items = services.database.list_visible_local_models(user["id"], str(args.get("query") or ""))
+    if source is not None:
+        items = [item for item in items if item["source"] == source]
     return {
         "items": items,
         "count": len(items),
@@ -526,27 +592,28 @@ def _tool_model_files(services: McpServices, user: dict[str, Any], args: dict[st
     model = _visible_model(services, user, args)
     root = _model_root(services, model)
     if model["storage_backend"] == "s3" and (not model["cached"] or not root.is_dir()):
-        remote = services.model_storage.list_repository_files(model["repo_id"])
+        remote = services.model_storage.list_repository_files(model["repo_id"], source=model["source"])
         if not remote:
             raise McpToolError(f"S3 model files were not found for {model['repo_id']}.")
-        return remote
+        return {**remote, "source": model["source"]}
     result = services.indexer.files_for_model(model["repo_id"], source=model["source"])
     if not result:
         raise McpToolError(f"Local model not found: {model['repo_id']}")
-    return result
+    return {**result, "source": model["source"]}
 
 
 def _tool_check_updates(services: McpServices, user: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     if services.tracked_update_diff is None:
         raise McpToolError("Update checking is not available in this deployment.")
     model = _visible_model(services, user, args)
-    return services.tracked_update_diff(model, _model_root(services, model))
+    diff = services.tracked_update_diff(model, _model_root(services, model))
+    return {**diff, "source": model["source"]}
 
 
 def _tool_verify_copy(services: McpServices, user: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     model = _visible_model(services, user, args)
     try:
-        return verify_copy(_model_root(services, model))
+        return {**verify_copy(_model_root(services, model)), "source": model["source"]}
     except VerifyError as error:
         raise McpToolError(str(error)) from error
 
@@ -576,7 +643,6 @@ def _download_options(args: dict[str, Any]) -> dict[str, Any]:
     if exclude is not None and not (isinstance(exclude, list) and all(isinstance(i, str) for i in exclude)):
         raise McpToolError("exclude_patterns must be a list of strings.")
     return {
-        "revision": str(args.get("revision") or "main").strip() or "main",
         "mode": mode,
         "gguf_path": str(args.get("gguf_path") or ""),
         "exclude_unsafe": bool(args.get("exclude_unsafe")),
@@ -604,17 +670,18 @@ def _tool_plan_download(services: McpServices, user: dict[str, Any], args: dict[
     except SelectionError as error:
         raise McpToolError(str(error)) from error
     source = _resolve_source(services, args)
-    target = repository_path(validated, services.settings.model_storage, source=source or "huggingface")
+    revision = _revision(services, args, source)
+    target = repository_path(validated, services.settings.model_storage, source=source)
     try:
         details = services.downloads.hub.model_details(
-            validated, options["revision"], source=source
+            validated, revision, source=source
         )
         plan, _ = services.downloads._plan(
-            validated, options["revision"], selection, target, details, source or "huggingface"
+            validated, revision, selection, target, details, source
         )
     except Exception as error:
         raise McpToolError(f"Planning failed: {error}") from error
-    return {"status": "planned", "plan": plan.to_payload()}
+    return {"status": "planned", "source": source, "plan": plan.to_payload()}
 
 
 def _tool_queue_download(services: McpServices, user: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
@@ -623,7 +690,7 @@ def _tool_queue_download(services: McpServices, user: dict[str, Any], args: dict
     try:
         job = services.downloads.queue(
             str(args.get("repo_id") or ""),
-            options["revision"],
+            _revision(services, args, source),
             options["mode"],
             user_id=user["id"],
             gguf_path=options["gguf_path"],
@@ -634,7 +701,7 @@ def _tool_queue_download(services: McpServices, user: dict[str, Any], args: dict
         )
     except ValueError as error:
         raise McpToolError(str(error)) from error
-    result: dict[str, Any] = {"status": "queued", "job": job}
+    result: dict[str, Any] = {"status": "queued", "source": source, "job": job}
     if args.get("watch", True):
         # D13 default: the download subscribes its owner. A failed
         # subscription must not misreport the queued download.
@@ -690,10 +757,11 @@ def _tool_queue_update(services: McpServices, user: dict[str, Any], args: dict[s
             user_id=user["id"],
             custom_include=exact_patterns(applyable),
             update_merge=True,
+            source=model["source"],
         )
     except ValueError as error:
         raise McpToolError(str(error)) from error
-    return {"status": "queued", "paths": applyable, "job": job}
+    return {"status": "queued", "source": model["source"], "paths": applyable, "job": job}
 
 
 def _require_declared(services: McpServices, name: str) -> Any:
@@ -734,7 +802,7 @@ def _tool_move_copy(services: McpServices, user: dict[str, Any], args: dict[str,
         result = apply_move(plan, source, destination, indexer=services.indexer)
     except MoveError as error:
         raise McpToolError(str(error)) from error
-    return {"status": "moved", **result}
+    return {"status": "moved", "source": model["source"], **result}
 
 
 def _tool_delete_files(services: McpServices, user: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
@@ -756,8 +824,8 @@ def _tool_delete_files(services: McpServices, user: dict[str, Any], args: dict[s
     except DeletionError as error:
         raise McpToolError(str(error)) from error
     services.indexer.index_path(_model_root(services, model))
-    services.model_storage.sync_repository(model["repo_id"], _model_root(services, model))
-    return summary
+    services.model_storage.sync_repository(model["repo_id"], _model_root(services, model), source=model["source"])
+    return {**summary, "source": model["source"]}
 
 
 def _tool_delete_copy(services: McpServices, user: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
@@ -779,12 +847,13 @@ def _tool_delete_copy(services: McpServices, user: dict[str, Any], args: dict[st
             _model_root(services, model),
             model["repo_id"],
             model_storage=services.model_storage,
+            source=model["source"],
             storage_root=services.settings.model_storage,
         )
     except DeletionError as error:
         raise McpToolError(str(error)) from error
-    services.database.delete_local_model(model["repo_id"])
-    return {"status": "deleted", "repo_id": model["repo_id"]}
+    services.database.delete_local_model(model["repo_id"], source=model["source"])
+    return {"status": "deleted", "source": model["source"], "repo_id": model["repo_id"]}
 
 
 def _tool_rescan_storage(services: McpServices, user: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
@@ -820,11 +889,30 @@ TOOL_HANDLERS: dict[str, Callable[[McpServices, dict[str, Any], dict[str, Any]],
 }
 
 
-def _tool_scope(name: str) -> str | None:
+def _tool_policy(name: str) -> tuple[str, str] | None:
     for tool in tool_definitions():
         if tool["name"] == name:
-            return tool["requiredScope"]
+            return tool["requiredScope"], tool["requiredPermission"]
     return None
+
+
+def _audit_resource(arguments: Any) -> str | None:
+    from .config import validate_repo_id
+    from .sources import SOURCE_ID_PATTERN
+
+    if not isinstance(arguments, dict):
+        return None
+    repo_id = arguments.get("repo_id")
+    if not isinstance(repo_id, str) or len(repo_id) > 300:
+        return None
+    try:
+        repo_id = validate_repo_id(repo_id)
+    except ValueError:
+        return None
+    source = arguments.get("source")
+    if isinstance(source, str) and SOURCE_ID_PATTERN.fullmatch(source):
+        return f"{source}/{repo_id}"
+    return repo_id
 
 
 def call_tool(
@@ -835,14 +923,28 @@ def call_tool(
     services: McpServices,
 ) -> dict[str, Any]:
     """Run one tool, returning a CallToolResult-shaped dict."""
-    scope = _tool_scope(name)
-    if scope is None:
+    policy = _tool_policy(name)
+    if policy is None:
         raise LookupError(f"Unknown tool: {name}")
+    scope, permission = policy
+    services.tool = name
+    services.tool_outcome = "denied"
+    services.tool_resource = _audit_resource(arguments)
     try:
-        _require_scope(scopes, scope)
+        if services.session_permissions is None:
+            services.tool_reason = f"Missing scope: {scope}"
+            _require_scope(scopes, scope)
+        elif permission not in services.session_permissions:
+            services.tool_reason = f"Missing permission: {permission}"
+            raise McpToolError(f"This account lacks the '{permission}' permission required for that tool.")
+        services.tool_outcome = "error"
+        services.tool_reason = "Tool execution failed"
         handler = TOOL_HANDLERS[name]
         result = handler(services, user, arguments if isinstance(arguments, dict) else {})
-        return _text_call_result(result)
+        response = _text_call_result(result)
+        services.tool_outcome = "success"
+        services.tool_reason = None
+        return response
     except McpToolError as error:
         return {
             "content": [{"type": "text", "text": str(error)}],
@@ -870,7 +972,7 @@ def initialize_result(client_protocol_version: Any) -> dict[str, Any]:
             "library_list and model_files, check health with check_updates "
             "and verify_copy, preview with plan_download, then act with "
             "queue_download, queue_update, move_copy, or deletions. Acting "
-            "through this server uses the identity and scopes of the agent key."
+            "through this server requires the matching account permission or agent key scope."
         ),
     }
 
@@ -899,14 +1001,17 @@ def handle_mcp_message(
         return 200, _rpc_result(request_id, {})
     if method == "tools/list":
         tools = [
-            {key: value for key, value in tool.items() if key != "requiredScope"}
-            for tool in tool_definitions()
+            {key: value for key, value in tool.items() if key not in {"requiredScope", "requiredPermission"}}
+            for tool in tool_definitions(getattr(services.hub, "sources", None))
         ]
         return 200, _rpc_result(request_id, {"tools": tools})
     if method == "tools/call":
         params = payload.get("params") or {}
-        name = params.get("name")
+        name = params.get("name") if isinstance(params, dict) else None
         if not isinstance(name, str) or name not in TOOL_HANDLERS:
+            services.tool = "unknown"
+            services.tool_outcome = "denied"
+            services.tool_reason = "Unknown tool"
             return 400, _rpc_error(
                 request_id, INVALID_PARAMS, f"Unknown tool: {name!r}"
             )

@@ -6,7 +6,6 @@ import type {
   DownloadJob,
   HubModelDetails,
   LocalModelDetails,
-  RuntimeTarget,
   User,
   WatchRecord,
 } from '../types'
@@ -22,7 +21,6 @@ interface ModelPageProps {
   onQueued?: (repoId: string) => void
   onChanged?: () => void
   onToast: (message: string, tone?: 'success' | 'error') => void
-  canManageRuntimes: boolean
   user: User
   jobs: DownloadJob[]
 }
@@ -34,13 +32,12 @@ interface ModelPageProps {
 // Page reads, top to bottom: the header (name, state, watch) with a mono
 // fact line; for a hub model, the download zone (mode presets beside a
 // per-file table); for a copy, an ops line (state first, actions after)
-// that opens a manage panel for verify / move / delete / runtime; notes,
+// that opens a manage panel for verify / move / delete; notes,
 // full width; then the reading surface (card, files, GGUF, updates).
 export function ModelPage({
   onQueued,
   onChanged,
   onToast,
-  canManageRuntimes,
   user,
   jobs,
 }: ModelPageProps) {
@@ -72,13 +69,10 @@ export function ModelPage({
   const [watchError, setWatchError] = useState('')
   const [tab, setTab] = useState<SurfaceTab>('card')
   const [revision, setRevision] = useState('main')
-  const [managePanel, setManagePanel] = useState<'integrity' | 'delete' | 'runtime' | null>(null)
+  const [managePanel, setManagePanel] = useState<'integrity' | 'delete' | null>(null)
   const [manageIntent, setManageIntent] = useState<'verify' | 'move' | null>(null)
   const [autoCheckKey, setAutoCheckKey] = useState(0)
   const [searchParams] = useSearchParams()
-  // Send-to-runtime is deprecated: the door shows only when at least one
-  // target is configured, so the page never offers a dead control.
-  const [runtimeTargets, setRuntimeTargets] = useState<RuntimeTarget[] | null>(null)
   const [health, setHealth] = useState<import('../types').Health | null>(null)
   // The page holds operations on one specific copy; the URL pins it.
   const source = searchParams.get('source') || undefined
@@ -225,31 +219,13 @@ export function ModelPage({
     }
   }, [watchTouched, repoId, watched, watchBusy, source])
 
-  // Send-to-runtime is deprecated: the door shows only while at least one
-  // target is configured, so the page never offers a dead control.
-  useEffect(() => {
-    if (!canManageRuntimes || !inLibrary) {
-      setRuntimeTargets(null)
-      return
-    }
-    let ignore = false
-    api
-      .runtimeTargets()
-      .then((payload) => {
-        if (!ignore) setRuntimeTargets(payload.items)
-      })
-      .catch(() => {
-        if (!ignore) setRuntimeTargets([])
-      })
-    return () => {
-      ignore = true
-    }
-  }, [canManageRuntimes, inLibrary])
+  const effectiveSource = source ?? local?.model.source ?? model?.source
+  const isUpload = effectiveSource === 'user-upload'
 
   // Deep link from a card's update action: ?tab=updates.
   useEffect(() => {
-    if (inLibrary && searchParams.get('tab') === 'updates') setTab('updates')
-  }, [inLibrary, searchParams])
+    if (inLibrary && !isUpload && searchParams.get('tab') === 'updates') setTab('updates')
+  }, [inLibrary, isUpload, searchParams])
 
   // Library actions refresh the copy facts in place, so the pinned
   // fact lines stay truthful after a move, a cache swap, or a deletion.
@@ -260,7 +236,7 @@ export function ModelPage({
       .catch(() => undefined)
   }
 
-  function openManage(panel: 'integrity' | 'delete' | 'runtime', intent: 'verify' | 'move' | null = null) {
+  function openManage(panel: 'integrity' | 'delete', intent: 'verify' | 'move' | null = null) {
     if (managePanel === panel) {
       setManagePanel(null)
       return
@@ -289,7 +265,7 @@ export function ModelPage({
   const drift = inLibrary && watchRecord?.update_available === true
   const enabledSourceCount = (health?.sources ?? []).filter((profile) => profile.enabled).length
   const showSourceBadge = enabledSourceCount > 1
-  const resolvedSource = source ?? local?.model.source ?? model?.source ?? 'huggingface'
+  const resolvedSource = effectiveSource ?? 'huggingface'
   const upstreamHost = useMemo(() => {
     const candidate = model?.source_url ?? local?.model.source_url ?? ''
     try {
@@ -337,7 +313,7 @@ export function ModelPage({
             GGUF <span>{ggufFiles.length}</span>
           </button>
         )}
-        {inLibrary && (
+        {inLibrary && !isUpload && (
           <button
             id="surface-updates-tab"
             role="tab"
@@ -427,7 +403,7 @@ export function ModelPage({
                     : local.model.remote_uri}
                 </span>
                 <span className="sep">/</span>
-                <span>{local.model.sha ? `rev ${local.model.sha.slice(0, 7)} pinned` : 'no pinned revision'}</span>
+                <span>{local.model.partial_update ? 'Partially updated' : local.model.sha ? `rev ${local.model.sha.slice(0, 7)} pinned` : 'no pinned revision'}</span>
                 {local.model.storage_backend === 's3' ? (
                   <>
                     <span className="sep">/</span>
@@ -518,13 +494,12 @@ export function ModelPage({
             </span>
           )}
           <span className="ops-actions">
-            <button type="button" className="download-button compact" onClick={reviewDiff}>Review diff</button>
+            {!isUpload && (
+              <button type="button" className="download-button compact" onClick={reviewDiff}>Review diff</button>
+            )}
             <button type="button" className="secondary-button compact" onClick={() => openManage('integrity', 'verify')}>Verify</button>
             <button type="button" className="secondary-button compact" onClick={() => openManage('integrity', 'move')}>Move…</button>
             <button type="button" className="secondary-button compact danger" onClick={() => openManage('delete')}>Delete…</button>
-            {canManageRuntimes && runtimeTargets && runtimeTargets.length > 0 && (
-              <button type="button" className="secondary-button compact" onClick={() => openManage('runtime')}>Runtime…</button>
-            )}
           </span>
         </div>
       )}
@@ -542,7 +517,6 @@ export function ModelPage({
               onChanged?.()
               navigate('/local')
             }}
-            canManageRuntimes={canManageRuntimes}
             panel={managePanel}
             intent={manageIntent}
           />

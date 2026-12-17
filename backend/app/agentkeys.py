@@ -12,8 +12,8 @@ Scopes are a short ladder, ordered from observing to acting:
 - ``search`` — discover repositories on the Hub.
 - ``read`` — read the library: stored copies, files, update diffs,
   verify reports, storage locations, and download state.
-- ``queue`` — ask the library to fetch: downloads, update application,
-  cache restores, and runtime dispatch.
+- ``queue`` — ask the library to fetch: downloads, updates, and
+  cache restores.
 - ``mutate`` — change stored content: delete files or whole copies,
   move between locations, evict caches, rescan storage.
 
@@ -34,8 +34,10 @@ AGENT_KEY_PREFIX = "ak_"
 AGENT_KEY_SCOPES: dict[str, str] = {
     "search": "Discover repositories on the Hub.",
     "read": "Read the library: copies, files, update diffs, verify reports, locations, download state.",
-    "queue": "Ask the library to fetch: downloads, updates, restores, runtime dispatch.",
+    "queue": "Queue downloads, updates and restores.",
     "mutate": "Change stored content: deletions, moves, cache eviction, storage scans.",
+    "hub:read": "Read the served catalog: search, details, file lists. For hub clients.",
+    "hub:pull": "Download bytes through the served hub with HTTP Range support.",
 }
 
 MAX_AGENT_KEYS = 64
@@ -82,6 +84,20 @@ def generate_agent_key() -> tuple[str, str]:
 def key_hint(raw: str) -> str:
     """A display fragment for listing pages; useless for authentication."""
     return f"…{raw[-4:]}"
+
+
+class AgentOwner(dict):
+    """Owner visibility with separate attribution for nested grant checks.
+
+    Only the owner's public fields are mapping entries. The key id and
+    request context stay out of serialized user records.
+    """
+
+    def __init__(self, user: dict, key_id: str, request: Any):
+        super().__init__(user)
+        self.key_id = key_id
+        self.request_id = request.state.request_id
+        self.client_ip = request.state.client_ip
 
 
 def resolve_agent_bearer(

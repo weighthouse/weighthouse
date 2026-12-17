@@ -2,7 +2,7 @@
 
 ## Backend
 
-Python 3.13 is the baseline; the CI image and the production image both use it.
+Python 3.13 is the baseline. The CI image and the production image both use it.
 
 ```bash
 python3 -m venv .venv
@@ -13,19 +13,37 @@ PYTHONPATH="$PWD/backend" MODEL_STORAGE="$PWD/models" DATA_DIR="$PWD/data" \
 
 ## Frontend
 
-Node.js 22 or newer; the lockfile is maintained with npm 10.9.8. The Vite dev server proxies `/api` to port 7860.
+Use Node.js 22 or newer. The lockfile is maintained with npm 10.9.8. The Vite dev server proxies `/api` to port 7860.
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
 ## Tests and build
 
+Run these from the repository root after installing dependencies. PostgreSQL tests use `TEST_POSTGRES_URL` and skip when it's unset. Only point it at a disposable test database. The suite creates and removes test data.
+
 ```bash
-PYTHONPATH="$PWD/backend" .venv/bin/pytest backend/tests
-cd frontend && npm test && npm run build
+PYTHONPATH=backend .venv/bin/python -m pytest -q -rs backend/tests
+(cd frontend && npm test && npm run build)
 ```
 
-CI and the published image are maintained by the workflows in `.github/workflows/`.
+After changing permissions, regenerate the [permissions matrix](rbac-matrix.md) and review the diff.
+
+```bash
+PYTHONPATH=backend .venv/bin/python scripts/rbac_matrix.py > docs/rbac-matrix.md
+git diff -- docs/rbac-matrix.md
+```
+
+## Dependency checks
+
+Development CI also checks Python requirements and the frontend dependency tree. To repeat those checks with current advisory data, install `pip-audit` in a separate environment or use its command on your path.
+
+```bash
+pip-audit -r backend/requirements.txt
+(cd frontend && npm audit --audit-level=high)
+```
+
+The public [image workflow](../.github/workflows/image-ghcr.yml) covers the release image. See the [security model](security.md) for the scope of the checks.

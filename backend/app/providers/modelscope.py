@@ -12,11 +12,9 @@ first use; an explicit MODELSCOPE_ENDPOINT is trusted without probing.
 
 from __future__ import annotations
 
-import fnmatch
 import json
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 

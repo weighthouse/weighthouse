@@ -23,23 +23,22 @@ from urllib.parse import urlsplit
 SOURCE_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-SOURCE_HUGGINGFACE = "huggingface"
-SOURCE_MODELSCOPE = "modelscope"
+from .providers import (
+    KNOWN_PROVIDERS,
+    PROVIDERS,
+    SOURCE_HUGGINGFACE,
+    SOURCE_MODELSCOPE,
+)
+
 SOURCE_USER_UPLOAD = "user-upload"
 
-KNOWN_PROVIDERS = (SOURCE_HUGGINGFACE, SOURCE_MODELSCOPE)
-
 _PROVIDER_DEFAULTS = {
-    SOURCE_HUGGINGFACE: {
-        "display_name": "Hugging Face",
-        "endpoint": "https://huggingface.co",
-        "token_env": "HF_TOKEN",
-    },
-    SOURCE_MODELSCOPE: {
-        "display_name": "ModelScope",
-        "endpoint": None,
-        "token_env": "MODELSCOPE_API_TOKEN",
-    },
+    pid: {
+        "display_name": spec.display_name,
+        "endpoint": spec.default_endpoint,
+        "token_env": spec.token_env,
+    }
+    for pid, spec in PROVIDERS.items()
 }
 
 
@@ -174,16 +173,20 @@ class SourceProfile:
 
 
 class SourceRegistry:
-    def __init__(self, profiles: list[SourceProfile], primary_id: str):
-        if not any(profile.enabled for profile in profiles):
-            raise SourceConfigError(
-                "No sources are enabled. Enable at least one "
-                "(ENABLE_MODELSCOPE=true, or remove DISABLE_HUGGINGFACE) — "
-                "see .env.example and docs/sources.md."
-            )
+    def __init__(self, profiles: list[SourceProfile], primary_id: str | None):
         by_id = {profile.id: profile for profile in profiles}
         if len(by_id) != len(profiles):
             raise SourceConfigError("Source ids must be unique.")
+        if not any(profile.enabled for profile in profiles):
+            # Closed library: nothing upstream is configured. Boot is
+            # allowed; the library serves stored copies and refuses
+            # fetches with one honest error.
+            self._profiles = profiles
+            self._by_id = by_id
+            self._primary_id = None
+            return
+        if primary_id is None:
+            raise SourceConfigError("An enabled source requires a primary.")
         if primary_id not in by_id:
             raise SourceConfigError(f"Primary source {primary_id!r} is not enabled.")
         if not by_id[primary_id].enabled:
@@ -194,10 +197,14 @@ class SourceRegistry:
 
     @property
     def primary(self) -> SourceProfile:
+        if self._primary_id is None:
+            raise SourceConfigError(
+                "No upstream sources are enabled; this library serves stored copies only."
+            )
         return self._by_id[self._primary_id]
 
     @property
-    def primary_id(self) -> str:
+    def primary_id(self) -> str | None:
         return self._primary_id
 
     def enabled_sources(self) -> list[SourceProfile]:
@@ -218,6 +225,17 @@ class SourceRegistry:
 
     def health_payload(self) -> list[dict[str, Any]]:
         return [profile.health_payload() for profile in self._profiles]
+
+
+def huggingface_connection(settings: Any, profile: SourceProfile | None) -> tuple[str, str | None]:
+    """Use the same endpoint and credential for metadata, planning and transfer."""
+    if profile is None:
+        return settings.hf_endpoint, settings.hf_token
+    endpoint = profile.endpoint or _PROVIDER_DEFAULTS[SOURCE_HUGGINGFACE]["endpoint"]
+    token = profile.token
+    if profile.token_env == "HF_TOKEN" and token is None:
+        token = settings.hf_token
+    return endpoint, token
 
 
 def _built_in_profiles(settings: Any) -> list[SourceProfile]:
@@ -324,11 +342,8 @@ def build_sources(settings: Any) -> SourceRegistry:
         profiles = _built_in_profiles(settings)
     enabled = [profile for profile in profiles if profile.enabled]
     if not enabled:
-        raise SourceConfigError(
-            "No sources are enabled. Enable at least one "
-            "(ENABLE_MODELSCOPE=true, or remove DISABLE_HUGGINGFACE) — "
-            "see .env.example and docs/sources.md."
-        )
+        # Closed-library posture: nothing upstream is configured.
+        return SourceRegistry(profiles=profiles, primary_id=None)
     primaries = [profile.id for profile in enabled if profile.primary]
     if len(primaries) > 1:
         raise SourceConfigError(

@@ -9,7 +9,6 @@ the nested manifest, and the database row.
 
 from __future__ import annotations
 
-import json
 import time as time_module
 from pathlib import Path
 
